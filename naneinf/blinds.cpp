@@ -107,10 +107,8 @@ void onHandPlayed(Balatro& g, int id) {
         }
         break;
     case BOSS_ARM:                 // permanently lower the played hand level
-        if (g.handLevels[g.scoring.handType] > 1) {
-            --g.handLevels[g.scoring.handType];
-            g.bossTriggered();
-        }
+        // the level itself was lowered before scoring (playHand step 2b)
+        if (g.armLoweredThisHand) g.bossTriggered();
         break;
     case BOSS_TOOTH:               // -$1 per card played
         g.money -= (int)g.scoring.played.size();
@@ -118,10 +116,16 @@ void onHandPlayed(Balatro& g, int id) {
         break;
     case BOSS_FISH:                // cards drawn face down after each hand
         g.drawFaceDownNextDraw = true; break;
+    // Both of these fire from Blind:drawn_to_hand, i.e. when cards are drawn
+    // AFTER the hand. The hand that beats the blind is followed by no draw,
+    // so it makes no roll. (Real log, BG8P4L4K step 1259: no 'cerulean_bell'
+    // draw on the winning hand.)
     case BOSS_CRIMSON_HEART:       // a different joker disabled each hand
-        g.rotateCrimsonHeart(); break;
+        if (!(g.score >= g.blindGoal)) g.rotateCrimsonHeart();
+        break;
     case BOSS_CERULEAN_BELL:
-        g.rollCeruleanForce(); break;
+        if (!(g.score >= g.blindGoal)) g.rollCeruleanForce();
+        break;
     default: break;
     }
 }

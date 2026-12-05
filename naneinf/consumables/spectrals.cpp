@@ -1,4 +1,5 @@
 // consumables/spectrals.cpp — all 18 Spectral cards. kind = 2.
+#include <algorithm>
 #include "../balatro.hpp"
 #include "../keys.hpp"
 
@@ -92,11 +93,18 @@ REGISTER_CONSUMABLE(Ouija, "Ouija", 2, 4)
 
 class Ectoplasm : public Consumable {         // negative on a random joker, -1 hand
 public:
-    bool canUse(const Balatro& g) const override { return !g.jokers.empty(); }
+    // Only jokers WITHOUT an edition are eligible, drawn in creation order.
+    // The hand-size cost grows: -1 the first time, -2 the second, ...
+    // (G.GAME.ecto_minus).
+    bool canUse(const Balatro& g) const override { return g.hasEditionlessJoker(); }
     void use(Balatro& g) override {
-        int i = g.rng->randint(keys::kEctoplasm(), 0, (int)g.jokers.size() - 1);
-        g.jokers[i]->edition = ED_NEGATIVE;
-        g.permanentHandSizeBonus -= 1;
+        Joker* j = g.pickEditionlessJoker(keys::kEctoplasm());
+        if (!j) return;
+        j->edition = ED_NEGATIVE;
+        ++g.ectoplasmUses;
+        g.permanentHandSizeBonus -= g.ectoplasmUses;
+        g.recomputeMods();                // the Negative joker frees a slot
+        g.refreshCosts();
     }
 };
 REGISTER_CONSUMABLE(Ectoplasm, "Ectoplasm", 2, 4)
@@ -105,14 +113,19 @@ class Immolate : public Consumable {          // destroy 5 random cards, +$20
 public:
     bool canUse(const Balatro& g) const override { return !g.hand.empty(); }
     void use(Balatro& g) override {
-        for (int n = 0; n < 5 && !g.hand.empty(); ++n) {
-            int i = g.rng->randint("immolate" + std::to_string(n),
-                                   0, (int)g.hand.size() - 1);
-            g.destroyCardLater(*g.hand[i]);
-            g.hand.erase(g.hand.begin() + i);
-        }
-        g.runDestructionWindow();
-        g.addMoney(20);                                   // ⚠ verify
+        // card.lua: ONE draw. The hand is put in creation order (sort_id),
+        // shuffled once with pseudoshuffle on 'immolate', and the first five
+        // die. Checked against the real log (BG8P4L4K step 247).
+        std::vector<Card*> tmp(g.hand.begin(), g.hand.end());
+        std::sort(tmp.begin(), tmp.end(),
+                  [](const Card* a, const Card* b) { return a->id < b->id; });
+        std::vector<int> order(tmp.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = (int)i;
+        g.rng->shuffle("immolate", order);
+        for (size_t n = 0; n < 5 && n < order.size(); ++n)
+            g.destroyCardLater(*tmp[order[n]]);
+        g.runDestructionWindow();         // also removes them from the hand
+        g.addMoney(20);
     }
 };
 REGISTER_CONSUMABLE(Immolate, "Immolate", 2, 4)
@@ -135,13 +148,15 @@ REGISTER_CONSUMABLE(Ankh, "Ankh", 2, 4)
 
 class Hex : public Consumable {    // polychrome a random joker, destroy the rest
 public:
-    bool canUse(const Balatro& g) const override { return !g.jokers.empty(); }
+    bool canUse(const Balatro& g) const override { return g.hasEditionlessJoker(); }
     void use(Balatro& g) override {
-        int i = g.rng->randint(keys::kHex(), 0, (int)g.jokers.size() - 1);
-        g.jokers[i]->edition = ED_POLY;
-        for (size_t k = 0; k < g.jokers.size(); ++k)
-            if ((int)k != i) g.queueDestroyJoker(*g.jokers[k]);
+        Joker* keep = g.pickEditionlessJoker(keys::kHex());
+        if (!keep) return;
+        keep->edition = ED_POLY;
+        for (auto& j : g.jokers)
+            if (j.get() != keep) g.queueDestroyJoker(*j);
         g.sweepJokers();
+        g.refreshCosts();
     }
 };
 REGISTER_CONSUMABLE(Hex, "Hex", 2, 4)

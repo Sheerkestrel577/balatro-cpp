@@ -25,14 +25,19 @@ struct Converter : public Consumable {
     };                                                                 \
     REGISTER_CONSUMABLE(Cls, Name, 0, Cost)
 
-CONVERT_TAROT(TheMagician,   "The Magician",   2, 3, c->enhancement = ENH_LUCKY;)
-CONVERT_TAROT(TheEmpress,    "The Empress",    2, 3, c->enhancement = ENH_MULT;)
-CONVERT_TAROT(TheHierophant, "The Hierophant", 2, 3, c->enhancement = ENH_BONUS;)
-CONVERT_TAROT(TheLovers,     "The Lovers",     1, 3, c->enhancement = ENH_WILD;)
-CONVERT_TAROT(TheChariot,    "The Chariot",    1, 3, c->enhancement = ENH_STEEL;)
-CONVERT_TAROT(Justice,       "Justice",        1, 3, c->enhancement = ENH_GLASS;)
-CONVERT_TAROT(TheDevil,      "The Devil",      1, 3, c->enhancement = ENH_GOLD;)
-CONVERT_TAROT(TheTower,      "The Tower",      1, 3, c->enhancement = ENH_STONE;)
+// Changing a card's enhancement goes through Card:set_ability, which rebuilds
+// the ability table and DROPS `played_this_ante`. So a card that was played
+// this ante and then enhanced is no longer debuffed by The Pillar. (Real log,
+// BG8P4L4K: 4D played at step 596, made Stone by The Tower at 599, not
+// debuffed under The Pillar at 650.)
+CONVERT_TAROT(TheMagician,   "The Magician",   2, 3, c->enhancement = ENH_LUCKY; c->playedThisAnte = false;)
+CONVERT_TAROT(TheEmpress,    "The Empress",    2, 3, c->enhancement = ENH_MULT; c->playedThisAnte = false;)
+CONVERT_TAROT(TheHierophant, "The Hierophant", 2, 3, c->enhancement = ENH_BONUS; c->playedThisAnte = false;)
+CONVERT_TAROT(TheLovers,     "The Lovers",     1, 3, c->enhancement = ENH_WILD; c->playedThisAnte = false;)
+CONVERT_TAROT(TheChariot,    "The Chariot",    1, 3, c->enhancement = ENH_STEEL; c->playedThisAnte = false;)
+CONVERT_TAROT(Justice,       "Justice",        1, 3, c->enhancement = ENH_GLASS; c->playedThisAnte = false;)
+CONVERT_TAROT(TheDevil,      "The Devil",      1, 3, c->enhancement = ENH_GOLD; c->playedThisAnte = false;)
+CONVERT_TAROT(TheTower,      "The Tower",      1, 3, c->enhancement = ENH_STONE; c->playedThisAnte = false;)
 CONVERT_TAROT(TheStar,       "The Star",       3, 3, c->suit = DIAMONDS;)
 CONVERT_TAROT(TheMoon,       "The Moon",       3, 3, c->suit = CLUBS;)
 CONVERT_TAROT(TheSun,        "The Sun",        3, 3, c->suit = HEARTS;)
@@ -95,7 +100,7 @@ public:
     // Creators need ROOM: this card is consumed first (freeing its own slot),
     // so "room" means at least one free slot after that.
     bool canUse(const Balatro& g) const override {
-        return (int)g.consumables.size() <= g.mods.consumableSlots;
+        return isHeld(g) || (int)g.consumables.size() < g.mods.consumableSlots;
     }
     void use(Balatro& g) override { g.createRandomConsumables(0, 2, keys::SRC_EMPEROR); }
 };
@@ -104,7 +109,7 @@ REGISTER_CONSUMABLE(TheEmperor, "The Emperor", 0, 3)
 class TheHighPriestess : public Consumable {
 public:
     bool canUse(const Balatro& g) const override {
-        return (int)g.consumables.size() <= g.mods.consumableSlots;
+        return isHeld(g) || (int)g.consumables.size() < g.mods.consumableSlots;
     }
     void use(Balatro& g) override { g.createRandomConsumables(1, 2, keys::SRC_PRIESTESS); }
 };
@@ -123,18 +128,31 @@ class TheFool : public Consumable {
 public:
     bool canUse(const Balatro& g) const override {
         return g.lastTarotIdx >= 0
-            && (int)g.consumables.size() < g.mods.consumableSlots;
+            && (isHeld(g) || (int)g.consumables.size() < g.mods.consumableSlots);
     }
     void use(Balatro& g) override { g.grantConsumable(g.lastTarotIdx); }
 };
 REGISTER_CONSUMABLE(TheFool, "The Fool", 0, 3)
 
-// STUBBED BY DESIGN (overview doc §8): stays in the pool at full weight so
-// shop/pack distributions are unchanged, but cannot be used.
+// 1 in 4: give a random EDITIONLESS joker Foil, Holographic or Polychrome.
+// card.lua use_consumeable — three draws, all on 'wheel_of_fortune':
+//   1. pseudorandom < normal/4            (Oops! All 6s doubles the odds)
+//   2. pseudorandom_element(editionless jokers, sorted by sort_id)
+//   3. poll_edition(key, nil, no_neg, GUARANTEED):  > 0.85 Polychrome,
+//      > 0.5 Holographic, otherwise Foil
+// A miss ("Nope!") makes only draw 1. Checked against the real log
+// (BG8P4L4K step 93: three draws; step 599: one).
 class TheWheelOfFortune : public Consumable {
 public:
-    bool canUse(const Balatro&) const override { return false; }
-    void use(Balatro&) override {}
+    bool canUse(const Balatro& g) const override { return g.hasEditionlessJoker(); }
+    void use(Balatro& g) override {
+        if (!g.chance(keys::wheelOfFortune(), 1, 4)) return;
+        Joker* j = g.pickEditionlessJoker(keys::wheelOfFortune());
+        if (!j) return;
+        double e = g.rng->random(keys::wheelOfFortune());
+        j->edition = e > 0.85 ? ED_POLY : e > 0.5 ? ED_HOLO : ED_FOIL;
+        g.refreshCosts();                 // an edition raises the sell value
+    }
 };
 REGISTER_CONSUMABLE(TheWheelOfFortune, "The Wheel of Fortune", 0, 3)
 

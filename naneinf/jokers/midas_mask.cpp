@@ -11,7 +11,7 @@ public:
     void interact(Balatro& g, int type, const EventData&, bool isCopy) override {
         if (type != HAND_DETERMINED || isCopy) return;
         for (Card* c : g.scoring.scored)
-            if (g.isFace(*c)) c->enhancement = ENH_GOLD;  // a NEW FACT
+            if (g.isFace(*c)) { c->enhancement = ENH_GOLD; c->playedThisAnte = false; }  // set_ability drops the mark
     }
 };
 REGISTER_JOKER(MidasMask, "Midas Mask", 2, 7)

@@ -23,6 +23,7 @@ public:
             if (c->enhancement == ENH_NONE) continue;
             xmult_ += 0.1;                  // ⚠ verify
             c->enhancement = ENH_NONE;      // a NEW FACT
+            c->playedThisAnte = false;      // set_ability drops the mark
         }
     }
 };

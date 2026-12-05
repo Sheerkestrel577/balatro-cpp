@@ -68,6 +68,9 @@ public:
     double pseudoseed(const std::string& key);
 
     const std::string& seed_string() const { return seed_; }
+    // read-only view of every stream's node state, for the diff tool
+    const std::unordered_map<std::string, double>& nodes() const { return nodes_; }
+    double hashed_seed() const { return hashed_seed_; }
 
     std::unique_ptr<RNG> clone() const override {
         return std::make_unique<BalatroRNG>(*this);   // members all copyable

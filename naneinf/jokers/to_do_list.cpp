@@ -11,14 +11,14 @@
 //    copies DO pay, keyed to this joker's target. Money lands before
 //    scoring (Bull sees it).
 //
-// ⚠ bit-parity caveat 1: base's pool order is the pairs(G.GAME.hands)
-//   iteration order (the table.sort in pseudorandom_element compares the
-//   integer array keys — a no-op), i.e. LuaJIT's hash order, NOT enum or
-//   alphabetical order. Enum order below must be checked against LuaJIT
-//   before trusting seed-exact picks (see rng_selftest).
-// ⚠ bit-parity caveat 2: the real game consumes 'to_do' when the shop
-//   card is GENERATED (set_ability), even if never bought. We roll at
-//   add-to-jokers time. Same-stream picks desync for shop-skipped copies.
+// Pool order: pairs(G.GAME.hands) order, i.e. the Lua table's hash order,
+//   NOT enum or alphabetical order. Taken from the real log (20 of 20 rolls
+//   reproduced) — see Balatro::rollToDoHand for the two unconfirmed slots.
+// Timing: the game draws from 'to_do' when the card is GENERATED
+//   (set_ability), even if it is never bought. The shop and Buffoon packs
+//   now roll on sight and hand the result over on purchase; a To Do List
+//   made any other way rolls when it joins the jokers, which is the same
+//   moment.
 #include "../balatro.hpp"
 #include "../keys.hpp"
 
@@ -27,15 +27,17 @@ namespace {
 class ToDoList : public Joker {
     int want_ = -1;                       // -1 = not yet rolled
 
+    // Both draws go through Balatro::rollToDoHand, which uses the game's own
+    // hand-table order (the old enum order reproduced 0 of 20 real rolls).
     void roll(Balatro& g, bool excludeCurrent) {
-        int pool[NUM_HAND_TYPES], n = 0;
-        for (int h = 0; h < NUM_HAND_TYPES; ++h)
-            if (g.handVisible[h] && !(excludeCurrent && h == want_))
-                pool[n++] = h;
-        want_ = pool[g.rng->randint(keys::kToDoList(g.ante), 0, n - 1)];
+        want_ = g.rollToDoHand(excludeCurrent ? want_ : -1);
     }
 
 public:
+    // Bought from a shop or pack: the target was rolled when the card first
+    // appeared, so take that value instead of rolling again.
+    void setCreationRoll(int v) override { if (v >= 0) want_ = v; }
+
     void interact(Balatro& g, int type, const EventData&, bool isCopy) override {
         if (type == JOKERS_CHANGED) {     // fires right after addJoker()
             if (!isCopy && want_ < 0) roll(g, false);

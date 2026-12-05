@@ -45,6 +45,13 @@ NF_API void nf_seed(void* h, char* out, int n) {
 // ---------------------------------------------------------------- actions
 NF_API int nf_num_actions() { return NUM_ACTIONS; }
 
+// The fixed-width caps this library was built with: {MAX_HAND, MAX_JOKERS,
+// MAX_CONSUMABLES, MAX_SHOP}. Python reads them from here so the action ids
+// it computes can never drift from balatro.hpp again.
+NF_API void nf_caps(int32_t* out) {
+    out[0] = MAX_HAND; out[1] = MAX_JOKERS; out[2] = MAX_CONSUMABLES; out[3] = MAX_SHOP;
+}
+
 NF_API void nf_legal(void* h, int32_t* out) {
     Balatro* g = static_cast<Balatro*>(h);
     bool mask[NUM_ACTIONS];

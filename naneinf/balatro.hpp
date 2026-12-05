@@ -2,6 +2,7 @@
 #pragma once
 #include <deque>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,18 @@ public:
     int edition = ED_NONE;
     int baseCost = 3;
     int bonusSell = 0;
-    int sellValue() const { return baseCost / 2 + bonusSell; }
+    int cost = -1;                // current buy price; see Joker::cost
+    // Is this very card sitting in the consumable slots? A HELD creator
+    // (The Fool, Emperor, High Priestess) can always be used, because using
+    // it frees its own slot; one taken from a pack or bought-and-used needs
+    // a free slot (card.lua can_use_consumeable: `... or self.area ==
+    // G.consumeables`).
+    bool isHeld(const Balatro& g) const;
+    int sellValue() const {
+        int c = cost >= 0 ? cost : baseCost;
+        int half = c / 2;
+        return (half < 1 ? 1 : half) + bonusSell;
+    }
 };
 
 struct ConsumableInfo {
@@ -55,6 +67,8 @@ struct PackOffer {
     int size = PACKSZ_NORMAL;
     int cost = 4;
     bool taken = false;
+    int baseCost = 4;      // before the Clearance Sale / Liquidation discount
+    bool couponed = false; // Coupon Tag: stays free through a reprice
 };
 
 // One item inside an opened pack.
@@ -64,6 +78,8 @@ struct PackCard {
     Card card;             // for kind 2
     int edition = ED_NONE;
     bool taken = false;
+    int serial = 0;        // creation order, carried onto the joker
+    int creationRoll = -1; // see Joker::setCreationRoll
 };
 
 const char* voucherName(int id);
@@ -104,6 +120,10 @@ struct ShopItem {
     int cost = 0;
     int edition = ED_NONE;
     bool sold = false;
+    int baseCost = 0;      // before edition surcharge and discount
+    int creationRoll = -1; // see Joker::setCreationRoll (To Do List's hand)
+    int serial = 0;        // creation order, carried onto the joker
+    bool couponed = false; // Coupon / Uncommon / Rare Tag: free
 };
 
 // ---- interaction layer ----
@@ -238,7 +258,15 @@ public:
 
     // ---- shop / ante state ----
     std::vector<ShopItem> shop;
-    int shopVoucher = V_NONE;       // one per ante, first shop only
+    int shopVoucher = V_NONE;       // the voucher A_BUY_VOUCHER buys (see below)
+    // EVERY voucher on offer in this shop: the ante's own voucher (if not
+    // bought yet), then one per Voucher Tag. `shopVoucher` points at the
+    // one A_BUY_VOUCHER will buy — the first by default; selectShopVoucher
+    // moves it. (The action list has a single buy-voucher action.)
+    std::vector<int> shopVouchers;
+    void selectShopVoucher(int i) {
+        if (i >= 0 && i < (int)shopVouchers.size()) shopVoucher = shopVouchers[i];
+    }
     bool voucherBought = false;
     // ---- reroll pricing (common_events.lua calculate_reroll_cost) ----
     // cost = freeRerolls > 0 ? 0 : (base + increase)
@@ -253,6 +281,55 @@ public:
     //             and why sell-then-rebuy grants another in the same shop.
     int rerollCostIncrease = 0;
     int freeRerolls = 0;
+    // ---- prices (Card:set_cost) ----
+    // discount_percent: Clearance Sale 25, Liquidation 50.
+    int discountPercent() const {
+        return ownedVouchers[V_LIQUIDATION] ? 50
+             : ownedVouchers[V_CLEARANCE_SALE] ? 25 : 0;
+    }
+    static int editionSurcharge(int ed) {
+        return ed == ED_FOIL ? 2 : ed == ED_HOLO ? 3
+             : (ed == ED_POLY || ed == ED_NEGATIVE) ? 5 : 0;
+    }
+    // max(1, floor((base + edition + 0.5) * (100 - discount) / 100))
+    int priceOf(int base, int edition = ED_NONE) const;
+    // Re-price everything that exists (shop cards, packs, owned jokers and
+    // consumables). The game calls set_cost on EVERY card when a discount
+    // voucher is redeemed, so the shop you are standing in changes too.
+    void refreshCosts();
+    // poll_edition(key, mod, no_neg): one roll, thresholds scaled by the
+    // edition rate (Hone x2, Glow Up x4). Returns an ED_* value.
+    int pollEdition(const std::string& key, double mod = 1.0, bool noNeg = false);
+    double editionRate() const {
+        return ownedVouchers[V_GLOW_UP] ? 4.0 : ownedVouchers[V_HONE] ? 2.0 : 1.0;
+    }
+    // G.GAME.shop.joker_max: 2, +1 for Overstock, +1 for Overstock Plus.
+    int shopSlots() const {
+        return 2 + (ownedVouchers[V_OVERSTOCK] ? 1 : 0)
+                 + (ownedVouchers[V_OVERSTOCK_PLUS] ? 1 : 0);
+    }
+    std::set<int> orbitalRolledAntes;   // antes whose 3 'orbital' rolls are done
+    // registry index of the consumable being resolved right now (-1 = none).
+    // The used card still EXISTS while its effect runs (it dissolves after),
+    // so e.g. The Emperor can never create another Emperor.
+    int usingConsumableIdx = -1;
+    int nextSerial = 1;             // creation-order counter (sort_id)
+    bool armLoweredThisHand = false;   // transient: set and read inside playHand
+    bool voucherRolledAtRoundEnd = false;   // next ante's voucher already drawn
+    int ectoplasmUses = 0;          // G.GAME.ecto_minus - 1
+    // 'A random joker without an edition', the way Wheel of Fortune,
+    // Ectoplasm and Hex draw it: editionless jokers in CREATION order, one
+    // pseudorandom_element draw on `key`. nullptr if there is none.
+    Joker* pickEditionlessJoker(const std::string& key);
+    // To Do List's draw: one pick on 'to_do' among the visible hands, in the
+    // game's own table order (see balatro.cpp). `exclude` = current target
+    // or -1. Also called when a To Do List merely APPEARS in a shop or pack.
+    int rollToDoHand(int exclude);
+    bool hasEditionlessJoker() const {
+        for (auto& j : jokers)
+            if (!j->pendingDestroy && j->edition == ED_NONE) return true;
+        return false;
+    }
     int rerollBaseCost() const {
         int base = 5;
         if (ownedVouchers[V_REROLL_SURPLUS]) base -= 2;
@@ -326,8 +403,15 @@ public:
     void rollBoss();                         // fewest-appearances rule
     void rerollBoss();
     double bossMultiplier(int id) const { return BOSS_DEFS[id].mult; }
-    bool bossActive() const { return blindIdx == 2 && bossId >= 0
-                                     && !bossIsDisabled(); }
+    // A boss only acts while its blind is being played (and on the screen
+    // right after). In the SHOP before the boss blind there is no active
+    // blind: cards dealt for an Arcana / Spectral pack must not be turned
+    // face down by The Wheel, debuffed by The Club, and so on. (Real log,
+    // BG8P4L4K step 693: the simulator drew from 'wheel' for a pack deal.)
+    bool bossActive() const {
+        return blindIdx == 2 && bossId >= 0 && !bossIsDisabled()
+            && (phase == PHASE_PLAYING || phase == PHASE_CASH_OUT);
+    }
     // Debuff is an INTERPRETATION (spec §5): never stored for boss effects.
     bool isDebuffed(const Card& c) const;
     BigNum blindGoal;
@@ -388,12 +472,18 @@ public:
     void rerollShop_unused();
     void rollShopSlot(int i);
     ShopItem nextShopItem();          // draw the next item from the ante queue
+    // What actually fills a shop slot (create_card_for_shop): a held Uncommon
+    // or Rare Tag puts its free joker IN this slot; otherwise nextShopItem().
+    ShopItem nextShopCard();
+    void applyEditionTag(ShopItem& item);   // Negative / Foil / Holo / Poly Tag
     int  drawFromPool(const std::string& key, const std::vector<int>& pool,
                       std::vector<int>& taken, bool isConsumablePool = false);
     bool consumableLocked(int registryIdx) const;
     bool jokerAvailable(int registryIdx) const;
     bool jokerInPool(int registryIdx) const;   // yes_/no_pool_flag gate
     bool consumableAvailable(int registryIdx) const;
+    int consumableIndex(const std::string& name) const;   // -1 if unknown
+    int planetForHand(int handType) const;                // registry index
     void applyVouchers();
     // Voucher pool draw (spec §6): mirrors Balatro's get_next_voucher_key.
     // A slot is UNAVAILABLE if already owned, or if it is an upgrade whose
@@ -450,7 +540,9 @@ public:
     struct CashOut {
         int blindReward = 0, handsBonus = 0, goldCards = 0;
         int jokerTotal = 0, investmentTag = 0, interest = 0;
-        int total() const { return blindReward + handsBonus + goldCards
+        // goldCards is NOT part of the pending total: held Gold cards pay
+        // straight into the wallet when the round ends (see computeCashOut).
+        int total() const { return blindReward + handsBonus
                                  + jokerTotal + investmentTag + interest; }
     };
     // 1) Round ends: compute and FREEZE the itemized list. Nothing is

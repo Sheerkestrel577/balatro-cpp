@@ -990,6 +990,10 @@ static void testShopAndStreams() {
         g.enterBlindSelect(); g.applyAction(A_SELECT_BLIND);
         g.computeCashOut(0); g.applyAction(A_CONFIRM_CASHOUT);
         g.money = 100;
+        // the shop now keeps a LIST of vouchers on offer (Voucher Tags add
+        // more); make Grabber this ante's own voucher, the only one on sale
+        g.anteVoucher = V_GRABBER;
+        g.shopVouchers = {V_GRABBER};
         g.shopVoucher = V_GRABBER;
         int h = g.mods.hands;
         CHECK(g.isLegal(A_BUY_VOUCHER), "voucher purchasable");
@@ -1876,7 +1880,7 @@ static void testHandTable() {
     // level-1 chips minus the known card chips gives the base.
     struct Row { int type; double baseC, baseM, gainC, gainM; };
     Row rows[] = {                        //              planet
-        {HIGH_CARD,       5,  1, 15, 1},  // Pluto
+        {HIGH_CARD,       5,  1, 10, 1},  // Pluto (+10 chips: real log, level 2 = 15)
         {PAIR,           10,  2, 15, 1},  // Mercury
         {TWO_PAIR,       20,  2, 20, 1},  // Uranus
         {THREE_OAK,      30,  3, 20, 2},  // Venus
@@ -2478,6 +2482,381 @@ static void testPlasmaFloor() {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Tests added 5 Dec 2026 from the real-game diff (python/difflog.py against
+// the BBX log of seed BG8P4L4K, played to ante 25). Each block names the log
+// step that exposed the bug.
+// ---------------------------------------------------------------------------
+static bool toggleByCard(Balatro& g,
+                         std::initializer_list<std::pair<int, int>> cards) {
+    g.applyAction(A_CLEAR_SELECTION);
+    std::vector<bool> used(g.hand.size(), false);
+    for (auto rs : cards) {
+        bool ok = false;
+        for (size_t i = 0; i < g.hand.size() && i < (size_t)MAX_HAND; ++i)
+            if (!used[i] && g.hand[i]->rank == rs.first
+                && g.hand[i]->suit == rs.second) {
+                used[i] = true;
+                g.applyAction(A_TOGGLE_CARD_0 + (int)i);
+                ok = true; break;
+            }
+        if (!ok) return false;
+    }
+    return true;
+}
+static bool handHas(const Balatro& g, int rank, int suit) {
+    for (Card* c : g.hand) if (c->rank == rank && c->suit == suit) return true;
+    return false;
+}
+static std::string shopName(const Balatro& g, int i) {
+    const ShopItem& it = g.shop[i];
+    return it.kind == 0 ? jokerRegistry()[it.registryIdx].name
+                        : consumableRegistry()[it.registryIdx].name;
+}
+
+// The first two blinds and shops of the real run, action for action.
+static void testRealSeedBG8() {
+    Balatro g("BG8P4L4K");
+    g.enterBlindSelect();
+    auto* rng = dynamic_cast<BalatroRNG*>(g.rng.get());
+    auto node = [&](const char* k) {
+        auto it = rng->nodes().find(k);
+        return it == rng->nodes().end() ? -1.0 : it->second;
+    };
+    auto same = [](double a, double b) { return std::fabs(a - b) < 1e-12; };
+    // run start: the game has already rolled the round targets once and
+    // 'orbital' three times (no ante number in that key)
+    CHECK(same(node("orbital"), 0.6744598580408), "BG8: 'orbital' drawn 3x at the first blind select");
+    CHECK(same(node("idol1"), 0.7007319567992) && same(node("mail1"), 0.9213208668427)
+          && same(node("anc1"), 0.4245873605255) && same(node("cas1"), 0.2309581371336),
+          "BG8: Idol/Mail/Ancient/Castle rolled once at run start");
+    CHECK(std::string(tagName(g.anteTagA)) == "Uncommon Tag"
+          && std::string(tagName(g.anteTagB)) == "Voucher Tag", "BG8: ante 1 tags");
+
+    g.applyAction(A_SELECT_BLIND);
+    CHECK(g.hand.size() == 8 && handHas(g, 13, HEARTS) && handHas(g, 11, SPADES)
+          && handHas(g, 11, CLUBS) && handHas(g, 8, HEARTS) && handHas(g, 8, DIAMONDS)
+          && handHas(g, 3, SPADES) && handHas(g, 3, CLUBS) && handHas(g, 2, DIAMONDS),
+          "BG8: opening hand KH JS JC 8H 8D 3S 3C 2D");
+    CHECK(toggleByCard(g, {{13, HEARTS}, {3, SPADES}, {3, CLUBS}, {2, DIAMONDS}}), "BG8: select discard");
+    g.applyAction(A_DISCARD);
+    CHECK(handHas(g, 14, HEARTS) && handHas(g, 12, CLUBS) && handHas(g, 11, HEARTS)
+          && handHas(g, 4, SPADES), "BG8: drew AH QC JH 4S");
+    CHECK(toggleByCard(g, {{11, SPADES}, {11, HEARTS}, {11, CLUBS}, {8, HEARTS}, {8, DIAMONDS}}), "BG8: select full house");
+    g.applyAction(A_PLAY);
+    CHECK(g.score.toDouble() == 2025.0, "BG8: full house scores 2025");
+    g.computeCashOut(g.blindIdx);
+    // step 2: the targets are rolled again when the round ENDS
+    CHECK(same(node("idol1"), 0.3427341892822) && same(node("mail1"), 0.7230983689374),
+          "BG8: round targets re-rolled at round end, not at the next round start");
+    g.applyAction(A_CONFIRM_CASHOUT);
+    CHECK(g.money == 10, "BG8: $10 after the first cash-out");
+    CHECK(g.shop.size() == 2 && shopName(g, 0) == "The Duo" && shopName(g, 1) == "Seeing Double"
+          && g.shop[0].cost == 8 && g.shop[1].cost == 6, "BG8: shop 1 = The Duo $8, Seeing Double $6");
+    CHECK(g.packOffers[0].type == PACK_BUFFOON && g.packOffers[0].cost == 4
+          && g.packOffers[1].type == PACK_STANDARD && g.packOffers[1].size == PACKSZ_JUMBO
+          && g.packOffers[1].cost == 6, "BG8: shop 1 packs");
+    CHECK(std::string(voucherName(g.shopVoucher)) == "Clearance Sale", "BG8: ante 1 voucher");
+
+    g.applyAction(A_LEAVE_SHOP);
+    g.applyAction(A_SELECT_BLIND);
+    CHECK(toggleByCard(g, {{4, HEARTS}, {13, CLUBS}, {6, CLUBS}, {7, DIAMONDS}, {6, DIAMONDS}}), "BG8: discard 1");
+    g.applyAction(A_DISCARD);
+    CHECK(toggleByCard(g, {{14, HEARTS}, {5, HEARTS}, {8, CLUBS}, {9, DIAMONDS}, {8, DIAMONDS}}), "BG8: discard 2");
+    g.applyAction(A_DISCARD);
+    CHECK(toggleByCard(g, {{13, SPADES}, {11, SPADES}, {9, SPADES}, {8, SPADES}, {7, SPADES}}), "BG8: select flush");
+    g.applyAction(A_PLAY);
+    CHECK(g.score.toDouble() == 1681.0, "BG8: flush scores 1681");
+    g.computeCashOut(g.blindIdx);
+    g.applyAction(A_CONFIRM_CASHOUT);
+    CHECK(g.money == 19, "BG8: $19 after the second cash-out");
+    CHECK(shopName(g, 0) == "Golden Joker" && g.shop[0].cost == 6
+          && shopName(g, 1) == "Mercury" && g.shop[1].cost == 3, "BG8: shop 2 = Golden Joker $6, Mercury $3");
+    // step 12: Clearance Sale reprices what is ALREADY on sale, packs too
+    g.applyAction(A_BUY_VOUCHER);
+    CHECK(g.money == 9, "BG8: the voucher costs $10");
+    CHECK(g.shop[0].cost == 4 && g.shop[1].cost == 2, "BG8: Clearance Sale reprices the shop on the spot ($4, $2)");
+    CHECK(g.packOffers[0].cost == 4 && g.packOffers[1].cost == 3, "BG8: ...and the packs ($4, $3)");
+    g.applyAction(A_BUY_SLOT_0);
+    CHECK(g.money == 5 && g.jokers.size() == 1, "BG8: Golden Joker bought for $4");
+    CHECK(g.jokers[0]->sellValue() == 2, "BG8: sell value follows the discounted price");
+}
+
+static void testRealLogFixes() {
+    // --- prices: max(1, floor((base + edition + 0.5) * (100 - discount) / 100))
+    {
+        Balatro g(std::make_unique<MersenneRNG>(1));
+        CHECK(g.priceOf(6) == 6 && g.priceOf(6, ED_FOIL) == 8 && g.priceOf(6, ED_NEGATIVE) == 11,
+              "price: edition surcharge +2 / +3 / +5");
+        g.ownedVouchers[V_CLEARANCE_SALE] = true;
+        CHECK(g.priceOf(5) == 4 && g.priceOf(9) == 7 && g.priceOf(3) == 2
+              && g.priceOf(1) == 1 && g.priceOf(10) == 7,
+              "price: 25% off rounds like the game (5 -> 4, not 3)");
+        g.ownedVouchers[V_LIQUIDATION] = true;
+        CHECK(g.priceOf(5) == 2 && g.priceOf(1) == 1 && g.priceOf(10) == 5, "price: 50% off, never below $1");
+    }
+    // --- step 367: Four of a Kind does not contain a Two Pair
+    {
+        PassiveMods m;
+        Card a = C(13, SPADES), b = C(13, HEARTS), c = C(13, CLUBS), d = C(13, DIAMONDS), e = C(11, CLUBS);
+        std::vector<Card*> p{&a, &b, &c, &d, &e};
+        HandEvalResult r = evaluateHand(p, m);
+        CHECK(r.scoredType == FOUR_OAK && !r.contains(TWO_PAIR), "four of a kind does not contain two pair");
+        CHECK(r.contains(PAIR) && r.contains(THREE_OAK), "...but it does contain a pair and three of a kind");
+    }
+    // --- vouchers survive a joker change; Negative brings a slot
+    {
+        Balatro g(std::make_unique<MersenneRNG>(2));
+        g.ownedVouchers[V_PAINT_BRUSH] = true;
+        g.ownedVouchers[V_ANTIMATTER] = true;
+        g.ownedVouchers[V_CRYSTAL_BALL] = true;
+        g.applyVouchers();
+        Joker* j = give(g, "Joker");
+        CHECK(g.mods.handSize == 9 && g.mods.jokerSlots == 6 && g.mods.consumableSlots == 3,
+              "voucher effects survive adding a joker");
+        j->edition = ED_NEGATIVE; g.recomputeMods();
+        CHECK(g.mods.jokerSlots == 7, "a Negative joker brings its own slot");
+    }
+    // --- step 82: The Hanged Man really removes the cards from the hand
+    {
+        Balatro g(std::make_unique<MersenneRNG>(3));
+        g.startRound();
+        giveCon(g, "The Hanged Man");
+        size_t n = g.hand.size();
+        g.applyAction(A_TOGGLE_CARD_0); g.applyAction(A_TOGGLE_CARD_0 + 1);
+        CHECK(useCon(g, "The Hanged Man"), "hanged man usable");
+        CHECK(g.hand.size() == n - 2, "destroyed cards leave the hand");
+    }
+    // --- step 460: held Gold cards pay into the wallet at round end
+    // --- step 326: Blue Seal makes the planet of the last hand played
+    // --- step 483: a showdown boss pays $8
+    {
+        Balatro g(std::make_unique<MersenneRNG>(4));
+        g.startRound();
+        for (Card* c : g.hand) c->enhancement = ENH_GOLD;
+        g.hand[0]->seal = SEAL_BLUE;
+        g.scoring.handType = TWO_PAIR;
+        int m0 = g.money, n = (int)g.hand.size();
+        g.blindIdx = 2; g.bossId = BOSS_VIOLET_VESSEL;
+        int a0 = g.ante;
+        const auto& co = g.computeCashOut(2);
+        CHECK(g.money == m0 + 3 * n, "held gold cards pay immediately");
+        CHECK(co.blindReward == 8, "showdown boss pays $8");
+        CHECK(co.total() == co.blindReward + co.handsBonus + co.jokerTotal + co.investmentTag + co.interest,
+              "gold cards are not in the pending total");
+        CHECK(g.consumables.size() == 1 && g.consumables[0]->name == "Uranus", "blue seal: planet of the last hand");
+        CHECK(g.ante == a0 + 1, "the ante goes up when the boss falls, before cash-out");
+    }
+    // --- steps 830 / 1226: DNA's copy stays in hand, counts as held, and
+    //     Blueprint copies DNA
+    {
+        Balatro g(std::make_unique<MersenneRNG>(5));
+        give(g, "Blueprint"); give(g, "DNA");
+        g.startRound();
+        size_t n = g.hand.size();
+        int deckBefore = 0; for (const Card& c : g.deck) if (!c.destroyed) ++deckBefore;
+        g.applyAction(A_TOGGLE_CARD_0);
+        g.applyAction(A_PLAY);
+        int deckAfter = 0; for (const Card& c : g.deck) if (!c.destroyed) ++deckAfter;
+        CHECK(deckAfter == deckBefore + 2, "DNA + Blueprint add two copies");
+        CHECK(g.hand.size() == n - 1 + 2, "both copies are in the hand (no redraw needed)");
+        CHECK(g.scoring.held.size() == n - 1 + 2, "the copies were held cards for that same hand");
+    }
+    // --- step 418: a Blueprint copying Cartomancer makes a Tarot too
+    {
+        Balatro g(std::make_unique<MersenneRNG>(6));
+        give(g, "Blueprint"); give(g, "Cartomancer");
+        g.enterBlindSelect();
+        g.applyAction(A_SELECT_BLIND);
+        CHECK(g.consumables.size() == 2, "Blueprint + Cartomancer = two Tarots");
+        CHECK(g.consumables[0]->name != g.consumables[1]->name, "...and never the same one twice");
+    }
+    // --- step 958: Raised Fist is a per-held-card effect (Red Seal repeats it)
+    {
+        Balatro g(std::make_unique<MersenneRNG>(7));
+        give(g, "Raised Fist");
+        Card p1 = C(2, SPADES), h1 = C(13, HEARTS), h2 = C(13, HEARTS, ENH_NONE, ED_NONE, SEAL_RED);
+        std::vector<Card*> played{&p1}, held{&h1, &h2};
+        g.startRound();
+        g.playHand(played, held);
+        // High Card lvl 1: 5 + 2 = 7 chips; mult 1 + 20 + 20 = 41 (the LAST
+        // lowest held card carries it, and its Red Seal repeats it).
+        // Plasma: floor((7 + 41) / 2) = 24 -> 576. (Once per hand would be 196.)
+        CHECK(g.score.toDouble() == 576.0,
+              "raised fist: +20 twice on the last lowest card with a Red Seal");
+    }
+    // --- step 1351: The Arm lowers the level BEFORE the hand is scored
+    {
+        Balatro g(std::make_unique<MersenneRNG>(8));
+        g.blindIdx = 2; g.bossId = BOSS_ARM;
+        g.startRound();
+        g.handLevels[HIGH_CARD] = 3;
+        Card p1 = C(2, SPADES);
+        std::vector<Card*> played{&p1}, held;
+        g.playHand(played, held);
+        CHECK(g.handLevels[HIGH_CARD] == 2, "the arm lowers the level");
+        // level 2 high card: 15 + 2 chips, 2 mult -> balanced floor(19/2) = 9 -> 81
+        CHECK(g.score.toDouble() == 81.0, "...and this very hand already scores at the lower level");
+    }
+    // --- steps 648-651, 1639-1641: The Pillar
+    {
+        Balatro g(std::make_unique<MersenneRNG>(9));
+        g.startRound();
+        Card* played = g.hand[0];
+        g.applyAction(A_TOGGLE_CARD_0);
+        g.applyAction(A_PLAY);
+        CHECK(played->playedThisAnte, "a played card is marked");
+        g.computeCashOut(0); g.applyAction(A_CONFIRM_CASHOUT); g.applyAction(A_LEAVE_SHOP);
+        g.applyAction(A_SELECT_BLIND);
+        CHECK(played->playedThisAnte, "the mark lasts into the next blind of the ante");
+        played->enhancement = ENH_NONE;
+        giveCon(g, "The Tower");
+        // put it in hand slot 0 and enhance it
+        g.hand[0] = played; g.sel = Selection{};
+        g.applyAction(A_TOGGLE_CARD_0);
+        if (useCon(g, "The Tower"))
+            CHECK(!played->playedThisAnte, "changing the enhancement clears the mark");
+    }
+    // --- steps 802 / 1286: boss rerolls
+    {
+        Balatro g(std::make_unique<MersenneRNG>(10));
+        g.enterBlindSelect();
+        g.ownedVouchers[V_RETCON] = true; g.money = 100;
+        CHECK(g.blindIdx == 0 && g.isLegal(A_REROLL_BOSS), "the boss can be rerolled before the Small Blind");
+        int old = g.bossId, used = g.bossAppearances[old];
+        g.applyAction(A_REROLL_BOSS);
+        CHECK(g.bossAppearances[old] == used, "a rerolled-away boss keeps its use count");
+    }
+    // --- step 540: Hieroglyph drops the ante on the spot
+    {
+        Balatro g(std::make_unique<MersenneRNG>(11));
+        g.enterBlindSelect(); g.applyAction(A_SELECT_BLIND);
+        g.computeCashOut(0); g.applyAction(A_CONFIRM_CASHOUT);
+        g.ante = 5; g.money = 100;
+        g.anteVoucher = V_HIEROGLYPH; g.shopVouchers = {V_HIEROGLYPH}; g.shopVoucher = V_HIEROGLYPH;
+        int h = g.mods.hands;
+        g.applyAction(A_BUY_VOUCHER);
+        CHECK(g.ante == 4 && g.mods.hands == h - 1, "hieroglyph: -1 ante, -1 hand");
+    }
+    // --- step 392: Overstock refills every empty slot; rerolls refill too
+    {
+        Balatro g(std::make_unique<MersenneRNG>(12));
+        g.enterBlindSelect(); g.applyAction(A_SELECT_BLIND);
+        g.computeCashOut(0); g.applyAction(A_CONFIRM_CASHOUT);
+        g.money = 1000;
+        for (auto& it : g.shop) it.sold = true;           // both cards bought
+        g.anteVoucher = V_OVERSTOCK; g.shopVouchers = {V_OVERSTOCK}; g.shopVoucher = V_OVERSTOCK;
+        g.applyAction(A_BUY_VOUCHER);
+        int open = 0; for (auto& it : g.shop) if (!it.sold) ++open;
+        CHECK(open == 3, "overstock refills the whole shop to 3 cards");
+        g.shop[0].sold = true;
+        g.applyAction(A_REROLL_SHOP);
+        open = 0; for (auto& it : g.shop) if (!it.sold) ++open;
+        CHECK(open == 3, "a reroll refills every slot");
+        g.ownedVouchers[V_OVERSTOCK_PLUS] = true;
+        CHECK(g.shopSlots() == 4, "overstock plus adds the 4th slot");
+    }
+    // --- step 693: no boss effects in the shop before the boss blind
+    {
+        Balatro g(std::make_unique<MersenneRNG>(13));
+        g.blindIdx = 2; g.bossId = BOSS_WHEEL;
+        g.phase = PHASE_SHOP;
+        CHECK(!g.bossActive(), "a boss is not active in the shop");
+        g.phase = PHASE_PLAYING;
+        CHECK(g.bossActive(), "...only while its blind is played");
+    }
+    // --- step 962: Voucher Tags ADD vouchers; Diet Cola's Double Tag counts
+    {
+        Balatro g(std::make_unique<MersenneRNG>(14));
+        Joker* cola = give(g, "Diet Cola");
+        g.enterBlindSelect();
+        g.sel.joker = 0; (void)cola;
+        g.applyAction(A_SELL_JOKER);
+        CHECK(g.pendingDoubleTags == 1, "selling Diet Cola holds a Double Tag");
+        g.skipTag = TAG_VOUCHER;
+        g.applyAction(A_SKIP_BLIND);
+        g.applyAction(A_SELECT_BLIND);
+        g.computeCashOut(g.blindIdx); g.applyAction(A_CONFIRM_CASHOUT);
+        CHECK(g.shopVouchers.size() == 3, "ante voucher + two Voucher Tag vouchers on offer");
+        CHECK(g.shopVouchers[0] == g.anteVoucher, "the ante's own voucher is listed first");
+        g.money = 100;
+        g.selectShopVoucher(2);
+        int v = g.shopVoucher;
+        g.applyAction(A_BUY_VOUCHER);
+        CHECK(g.ownedVouchers[v] && g.shopVouchers.size() == 2 && !g.voucherBought,
+              "buying a tag voucher leaves the ante's voucher on sale");
+    }
+    // --- step 1681: Negative Tag makes the first editionless shop joker
+    //     Negative and free
+    {
+        Balatro g(std::make_unique<MersenneRNG>(15));
+        g.pendingTags.push_back(TAG_NEGATIVE);
+        ShopItem it; int guard = 0;
+        do { it = g.nextShopCard(); } while (it.kind != 0 && ++guard < 200);
+        // (an item that rolled its own edition is skipped by the tag)
+        while (it.kind != 0 || (it.edition != ED_NEGATIVE && !g.pendingTags.empty())) {
+            it = g.nextShopCard(); if (++guard > 400) break;
+        }
+        CHECK(it.kind == 0 && it.edition == ED_NEGATIVE && it.cost == 0 && g.pendingTags.empty(),
+              "negative tag: free Negative joker, tag spent");
+    }
+    // --- step 93: The Wheel of Fortune can be used
+    {
+        Balatro g(std::make_unique<MersenneRNG>(16));
+        CHECK(!makeCon("The Wheel of Fortune")->canUse(g), "wheel: needs an editionless joker");
+        give(g, "Joker");
+        CHECK(makeCon("The Wheel of Fortune")->canUse(g), "wheel: usable with one");
+    }
+    // --- step 773: a HELD Fool can be used with the slots full
+    {
+        Balatro g(std::make_unique<MersenneRNG>(17));
+        g.startRound();
+        giveCon(g, "The Fool"); giveCon(g, "The Sun");
+        g.lastTarotIdx = conIdx("The Sun");
+        CHECK(useCon(g, "The Fool"), "a held Fool is usable with full slots");
+        CHECK(g.consumables.size() == 2, "it frees its own slot for the copy");
+    }
+    // --- step 29: cards dealt for an Arcana pack go to the BOTTOM afterwards
+    {
+        Balatro g(std::make_unique<MersenneRNG>(18));
+        g.enterBlindSelect(); g.applyAction(A_SELECT_BLIND);
+        g.computeCashOut(0); g.applyAction(A_CONFIRM_CASHOUT);
+        g.money = 100;
+        g.packOffers[0].type = PACK_ARCANA; g.packOffers[0].size = PACKSZ_NORMAL;
+        Card* top = g.drawPile.back();
+        g.applyAction(A_BUY_PACK_0);
+        std::vector<Card*> dealt = g.hand;
+        g.applyAction(A_SKIP_PACK);
+        CHECK(!dealt.empty() && g.drawPile.back() != top, "the dealt cards are no longer on top");
+        CHECK(g.drawPile.front() == dealt.back(), "the last hand card is bottom-most");
+    }
+    // --- step 62: Standard Pack cards use the game's five per-ante streams
+    {
+        Balatro g("BG8P4L4K");
+        g.ante = 3;
+        // the real pack at step 62 came after earlier draws on these streams,
+        // so just check the stream NAMES: one card touches exactly these
+        Card c = g.randomPlayingCard("");
+        (void)c;
+        auto* rng = dynamic_cast<BalatroRNG*>(g.rng.get());
+        CHECK(rng->nodes().count("stdset3") && rng->nodes().count("frontsta3")
+              && rng->nodes().count("standard_edition3") && rng->nodes().count("stdseal3"),
+              "standard pack: stdset / frontsta / standard_edition / stdseal, no per-slot keys");
+    }
+    // --- step 247: Immolate is ONE shuffle on 'immolate'
+    {
+        Balatro g("BG8P4L4K");
+        g.enterBlindSelect(); g.applyAction(A_SELECT_BLIND);
+        giveCon(g, "Immolate");
+        size_t n = g.hand.size(); int m0 = g.money;
+        CHECK(useCon(g, "Immolate"), "immolate usable");
+        auto* rng = dynamic_cast<BalatroRNG*>(g.rng.get());
+        CHECK(g.hand.size() == n - 5 && g.money == m0 + 20, "immolate: five cards gone, +$20");
+        CHECK(rng->nodes().count("immolate") && !rng->nodes().count("immolate0"), "immolate: one stream, one draw");
+    }
+}
+
 int main() {
     testBigNum();
     testHandEval();
@@ -2500,6 +2879,8 @@ int main() {
     testSeedExact();
     testRealSeed();
     testConsumableRules();
+    testRealSeedBG8();
+    testRealLogFixes();
     std::printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;
 }

@@ -71,7 +71,25 @@ public:
     bool pendingDestroy = false;    // destruction queue mark
     bool faceDown = false;          // Amber Acorn
     bool disabled = false;          // Crimson Heart
-    int sellValue() const { return baseCost / 2 + bonusSell; }
+    // `cost` is the CURRENT buy price (edition surcharge and shop discount
+    // included), kept up to date by Balatro::refreshCosts(). The game derives
+    // sell value from it: max(1, floor(cost/2)) + extra value (Card:set_cost).
+    int cost = -1;                    // -1 = not priced yet -> baseCost
+    // Creation order (the game's sort_id). pseudorandom_element sorts cards
+    // by it, so 'a random joker' is drawn in CREATION order, not in the
+    // order the jokers currently sit. Stamped when the card is generated
+    // (shop slot, pack card) or, failing that, when it joins the jokers.
+    int serial = 0;
+    // A value rolled when the CARD was generated (in the shop or a pack),
+    // handed to the joker when it is bought. Only To Do List uses it: the
+    // game rolls its target hand the moment the card exists, even if it is
+    // never bought. -1 = nothing was rolled.
+    virtual void setCreationRoll(int) {}
+    int sellValue() const {
+        int c = cost >= 0 ? cost : baseCost;
+        int half = c / 2;
+        return (half < 1 ? 1 : half) + bonusSell;
+    }
 };
 
 // ---------- self-registration ----------

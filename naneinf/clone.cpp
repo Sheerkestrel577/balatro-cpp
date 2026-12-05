@@ -68,6 +68,7 @@ std::unique_ptr<Balatro> Balatro::cloneGame() const {
         v->edition = u->edition;
         v->baseCost = u->baseCost;
         v->bonusSell = u->bonusSell;
+        v->cost = u->cost;
         c->consumables.push_back(std::move(v));
     }
 
@@ -101,6 +102,7 @@ std::unique_ptr<Balatro> Balatro::cloneGame() const {
 
     c->shop = shop;
     c->shopVoucher = shopVoucher; c->voucherBought = voucherBought;
+    c->shopVouchers = shopVouchers;
     c->rerollCostIncrease = rerollCostIncrease;
     c->freeRerolls = freeRerolls;
     c->rerollsThisShop = rerollsThisShop;
@@ -122,6 +124,11 @@ std::unique_ptr<Balatro> Balatro::cloneGame() const {
     c->anteTagA = anteTagA; c->anteTagB = anteTagB;
     c->shopsThisAnte = shopsThisAnte;
     c->anteStarted = anteStarted;
+    c->orbitalRolledAntes = orbitalRolledAntes;
+    c->usingConsumableIdx = usingConsumableIdx;
+    c->nextSerial = nextSerial;
+    c->voucherRolledAtRoundEnd = voucherRolledAtRoundEnd;
+    c->ectoplasmUses = ectoplasmUses;
     c->generatedFirstPack = generatedFirstPack;
     c->flintActive = flintActive;
     c->verdantActive = verdantActive;

@@ -7,7 +7,11 @@ namespace {
 class Cartomancer : public Joker {
 public:
     void interact(Balatro& g, int type, const EventData&, bool isCopy) override {
-        if (type != BLIND_SELECTED || isCopy) return;
+        // card.lua setting_blind: there is NO blueprint guard, so a Blueprint
+        // or Brainstorm copying Cartomancer makes a Tarot too (real log,
+        // BG8P4L4K step 418: two Tarots, two draws on Tarotcar8).
+        (void)isCopy;
+        if (type != BLIND_SELECTED) return;
         g.createRandomConsumables(0, 1, keys::SRC_CARTOMANCER);
     }
 };

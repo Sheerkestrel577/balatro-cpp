@@ -90,10 +90,10 @@ HandEvalResult evaluateHand(const std::vector<Card*>& played,
         if (!pairs.empty()) note(PAIR, 2, bitsOfRank(pairs[0], 2));
         if (pairs.size() >= 2)
             note(TWO_PAIR, 4, bitsOfRank(pairs[0], 2) | bitsOfRank(pairs[1], 2));
-        // ⚠ verify: does the game count 4oaK as Two Pair (two pairs of the
-        // same rank)? Implemented YES pending in-game confirmation:
-        else if (!pairs.empty() && cnt[pairs[0]] >= 4)
-            note(TWO_PAIR, 4, bitsOfRank(pairs[0], 4));
+        // Four of a Kind does NOT contain a Two Pair (it needs two DIFFERENT
+        // ranks). Confirmed by the real log, BG8P4L4K step 367: K K K K J
+        // with Blueprint + Clever Joker scored 37,249, which is the total
+        // without Clever's +80 chips (twice).
         if (!trips.empty()) note(THREE_OAK, 3, bitsOfRank(trips[0], 3));
         for (int t : trips)
             for (int p : pairs)

@@ -109,8 +109,10 @@ void Balatro::startRound() {
     // Card contents between slots and silently repoint every Card*. We build
     // a pointer vector and shuffle that instead.
     drawPile.clear(); hand.clear(); discardPile.clear();
-    for (Card& c : deck) if (!c.destroyed) { c.playedThisAnte = false;
-                                             drawPile.push_back(&c); }
+    // (playedThisAnte is NOT cleared here. It lasts the whole ante and is
+    // cleared when the boss falls — clearing it every round meant The Pillar
+    // never debuffed anything. Real log, BG8P4L4K step 1640.)
+    for (Card& c : deck) if (!c.destroyed) drawPile.push_back(&c);
     std::vector<int> idx(drawPile.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
     rng->shuffle(keys::shuffle(ante), idx);
@@ -134,9 +136,11 @@ void Balatro::startRound() {
     handTypePlayedBeforeThisHand = false;
     handsPlayedThisRound = 0;
     for (auto& j : jokers) j->disabled = false;
-    resetRoundTargets();                  // roll Mail/Idol targets for this round
+    // (Mail / Idol / Castle / Ancient targets are NOT rolled here: the game
+    // rolls them once at run start and then at the END of every round —
+    // see enterBlindSelect() and computeCashOut().)
+    phase = PHASE_PLAYING;                // before the draw: bossActive() reads it
     drawToHandSize();
-    phase = PHASE_PLAYING;
     if (bossActive()) boss::onSelect(*this, bossId);
     else if (blindIdx == 2 && bossId >= 0 && mods.chicotCount > 0) {
         // Chicot INVERTS numeric bosses, once per copy (wiki-documented).
@@ -204,10 +208,59 @@ void Balatro::recomputeMods() {
     for (auto& j : jokers)
         if (!j->pendingDestroy)
             j->passiveModifiers(mods);    // never through copies
-    // vouchers will write here too (spec §6)
+    // Vouchers. They used to be applied only in buyVoucher(), so the next
+    // joker change (which calls this) silently wiped them.
+    if (ownedVouchers[V_SEED_MONEY])   mods.interestCap = 10;
+    if (ownedVouchers[V_MONEY_TREE])   mods.interestCap = 20;
+    if (ownedVouchers[V_GRABBER])      mods.hands += 1;
+    if (ownedVouchers[V_NACHO_TONG])   mods.hands += 1;
+    if (ownedVouchers[V_WASTEFUL])     mods.discards += 1;
+    if (ownedVouchers[V_RECYCLOMANCY]) mods.discards += 1;
+    if (ownedVouchers[V_PAINT_BRUSH])  mods.handSize += 1;
+    if (ownedVouchers[V_PALETTE])      mods.handSize += 1;
+    if (ownedVouchers[V_CRYSTAL_BALL]) mods.consumableSlots += 1;
+    if (ownedVouchers[V_ANTIMATTER])   mods.jokerSlots += 1;
+    if (ownedVouchers[V_HIEROGLYPH])   mods.hands -= 1;
+    if (ownedVouchers[V_PETROGLYPH])   mods.discards -= 1;
+    // A Negative card brings its own slot (edition.card_limit = 1).
+    for (auto& j : jokers)
+        if (!j->pendingDestroy && j->edition == ED_NEGATIVE) mods.jokerSlots += 1;
+    for (auto& c : consumables)
+        if (c->edition == ED_NEGATIVE) mods.consumableSlots += 1;
+}
+
+int Balatro::rollToDoHand(int exclude) {
+    // The pool is built with pairs(G.GAME.hands): the hands come out in the
+    // order of that Lua table's hash part, NOT weakest-to-strongest. This
+    // order reproduces all 20 To Do List rolls in the real log (BG8P4L4K).
+    // Flush House and Five of a Kind were never visible in that run, so
+    // their two positions are an unconfirmed guess. The log's game runs
+    // Steamodded 26.1002.0; an unmodded game may order the table differently.
+    static const int ORDER[NUM_HAND_TYPES] = {
+        FLUSH_HOUSE /*guess*/, FULL_HOUSE, FLUSH, PAIR, HIGH_CARD,
+        STRAIGHT_FLUSH, STRAIGHT, FIVE_OAK /*guess*/, FOUR_OAK, FLUSH_FIVE,
+        TWO_PAIR, THREE_OAK};
+    int pool[NUM_HAND_TYPES], n = 0;
+    for (int h : ORDER)
+        if (handVisible[h] && h != exclude) pool[n++] = h;
+    if (n == 0) return exclude;
+    return pool[rng->randint(keys::kToDoList(ante), 0, n - 1)];
+}
+
+Joker* Balatro::pickEditionlessJoker(const std::string& key) {
+    std::vector<Joker*> pool;
+    for (auto& j : jokers)
+        if (!j->pendingDestroy && j->edition == ED_NONE) pool.push_back(j.get());
+    if (pool.empty()) return nullptr;
+    std::sort(pool.begin(), pool.end(),
+              [](const Joker* a, const Joker* b) { return a->serial < b->serial; });
+    int i = rng->randint(key, 1, (int)pool.size());
+    return pool[i - 1];
 }
 
 void Balatro::addJoker(std::unique_ptr<Joker> j) {
+    if (j->serial == 0) j->serial = nextSerial++;
+    j->cost = priceOf(j->baseCost, j->edition);
     jokers.push_back(std::move(j));
     recomputeMods();
     broadcast(JOKERS_CHANGED, EventData{});
@@ -275,6 +328,16 @@ BigNum Balatro::playHand(const std::vector<Card*>& played,
         return BigNum{};                    // zero score, hand consumed
     }
 
+    // step 2b: The Arm lowers the played hand's level BEFORE it is scored
+    // (Blind:debuff_hand runs at the top of evaluate_play), so this very
+    // hand already scores at the lower level. (Real log, BG8P4L4K step
+    // 1351: High Card level 15 scored with level 14's 14 Mult.)
+    armLoweredThisHand = false;
+    if (bossActive() && bossId == BOSS_ARM && handLevels[scoring.handType] > 1) {
+        --handLevels[scoring.handType];
+        armLoweredThisHand = true;
+    }
+
     // step 3: HAND_DETERMINED broadcast
     EventData ed{};
     ed.handType = scoring.handType;
@@ -286,7 +349,7 @@ BigNum Balatro::playHand(const std::vector<Card*>& played,
     // base mult, and the per-level gain each planet grants.
     static const int base[NUM_HAND_TYPES][4] = {
         //  chips mult  c/lvl m/lvl        planet
-        {   5,  1, 15, 1},   // high card       Pluto   +15c +1m
+        {   5,  1, 10, 1},   // high card       Pluto   +10c +1m  (real log: lvl 2 = 15 chips)
         {  10,  2, 15, 1},   // pair             Mercury +15c +1m
         {  20,  2, 20, 1},   // two pair         Uranus  +20c +1m
         {  30,  3, 20, 2},   // three oak        Venus   +20c +2m
@@ -302,7 +365,11 @@ BigNum Balatro::playHand(const std::vector<Card*>& played,
     int lvl = handLevels[scoring.handType];
     double baseC = base[scoring.handType][0] + (lvl - 1) * base[scoring.handType][2];
     double baseM = base[scoring.handType][1] + (lvl - 1) * base[scoring.handType][3];
-    if (flintActive) { baseC /= 2.0; baseM /= 2.0; }     // The Flint
+    if (flintActive) {                                   // The Flint
+        // blind.lua modify_hand: halved and ROUNDED, mult at least 1.
+        baseC = std::max(std::floor(baseC * 0.5 + 0.5), 0.0);
+        baseM = std::max(std::floor(baseM * 0.5 + 0.5), 1.0);
+    }
     scoring.chips = BigNum(baseC);
     scoring.mult  = BigNum(baseM);
 
@@ -387,7 +454,19 @@ BigNum Balatro::playHand(const std::vector<Card*>& played,
         if (j->edition == ED_POLY) scoring.mult = scoring.mult * BigNum(1.5);
     }
 
-    // step 8: Observatory — N/A until vouchers exist
+    // step 8: Observatory — every Planet card HELD in the consumable slots
+    // that matches the played hand gives X1.5 Mult, after all jokers, in slot
+    // order. NOT checked against a real log (BG8P4L4K owns Observatory but
+    // never holds a planet while playing); written from the game's code.
+    if (ownedVouchers[V_OBSERVATORY]) {
+        const int p = planetForHand(scoring.handType);
+        if (p >= 0) {
+            const std::string& want = consumableRegistry()[p].name;
+            for (auto& c : consumables)
+                if (c->kind == 1 && c->name == want)
+                    scoring.mult = scoring.mult * BigNum(1.5);
+        }
+    }
 
     // steps 9-10: PLASMA BALANCE. Chips and Mult are averaged and the
     // result is ROUNDED DOWN — user-confirmed: 77 x 76 becomes 76 x 76,
@@ -436,6 +515,17 @@ void Balatro::destructionWindow() {
     if (!destroyed.empty()) {
         EventData ev{}; ev.cards = &destroyed;
         broadcast(CARDS_DESTROYED, ev);
+        // A destroyed card is GONE from every pile. It used to stay in
+        // `hand` (flagged destroyed), so after The Hanged Man the hand still
+        // counted the two dead cards and drew two too few.
+        auto dead = [](const Card* c) { return c->destroyed; };
+        const size_t before = hand.size();
+        hand.erase(std::remove_if(hand.begin(), hand.end(), dead), hand.end());
+        if (hand.size() != before) sel.cards.clear();
+        drawPile.erase(std::remove_if(drawPile.begin(), drawPile.end(), dead),
+                       drawPile.end());
+        discardPile.erase(std::remove_if(discardPile.begin(), discardPile.end(),
+                                         dead), discardPile.end());
     }
     sweepJokers();
 }
@@ -525,13 +615,16 @@ bool Balatro::isLegal(int a) const {
                                       && blindSkippable();
     case A_BUY_VOUCHER:        return phase == PHASE_SHOP
                                       && shopVoucher != V_NONE
-                                      && canAfford(10);
+                                      && canAfford(priceOf(10));
     case A_REROLL_SHOP:        return phase == PHASE_SHOP
                                       && canAfford(rerollCost());
     case A_LEAVE_SHOP:         return phase == PHASE_SHOP
                                       && packContents.empty();
     case A_REROLL_BOSS:
-        return phase == PHASE_BLIND_SELECT && blindIdx == 2
+        // The reroll button sits on the boss tile of the blind-select
+        // screen and works while the Small or Big Blind is still up.
+        // (Real log, BG8P4L4K step 1286: rerolled before the Small Blind.)
+        return phase == PHASE_BLIND_SELECT
                && canAfford(10)
                && (ownedVouchers[V_RETCON]
                    || (ownedVouchers[V_DIRECTORS_CUT] && bossRerollsThisAnte == 0));
@@ -641,7 +734,10 @@ bool Balatro::applyAction(int a) {
         if (con->name != "The Fool" && (con->kind == 0 || con->kind == 1))
             lastTarotIdx = idx;
 
+        usingConsumableIdx = idx;
         con->use(*this);
+        usingConsumableIdx = -1;
+        recomputeMods();                  // a Negative consumable's slot is gone
         EventData ev{}; ev.consumableId = con->kind;
         broadcast(CONSUMABLE_USED, ev);
         return true; }
@@ -700,9 +796,21 @@ BigNum Balatro::playSelected() {
     // press_play: The Hook eats 2 of the REMAINING cards before scoring,
     // and its victims hit the discard pile ahead of the played cards.
     if (bossActive() && bossId == BOSS_HOOK) boss::hookPressPlay(*this, remaining);
-    BigNum s = playHand(played, remaining);
-    for (Card* c : played) { c->playedThisAnte = true; discardPile.push_back(c); }
+    // The played cards leave the hand BEFORE scoring, so a joker that adds a
+    // card to the hand while scoring (DNA) really keeps it there. (This used
+    // to assign `hand = remaining` afterwards and threw DNA's copy away.)
     hand = remaining;
+    BigNum s = playHand(played, remaining);
+    for (Card* c : played) {
+        // Marked AFTER scoring on purpose: a DNA copy made while this hand
+        // scores is not "played this ante". (Real log, BG8P4L4K step 1641:
+        // under The Pillar the fresh copies of the King just played are not
+        // debuffed; only the card played in an earlier blind is.)
+        c->playedThisAnte = true;
+        // a card destroyed while scoring (Sixth Sense, Glass, ...) is gone:
+        // it must not come back into the deck at the end of the round
+        if (!c->destroyed) discardPile.push_back(c);
+    }
     sel = Selection{};
     if (blindGoal.toDouble() > 0 && score >= blindGoal) {
         // Blind beaten: the real game goes straight to end_round — there is
@@ -813,19 +921,32 @@ int Balatro::mostPlayedHand() const {
 }
 
 void Balatro::rotateCrimsonHeart() {
+    // blind.lua: candidates are the jokers NOT currently debuffed (all of
+    // them if there is only one), drawn in CREATION order on the single
+    // stream 'crimson_heart' (no per-hand suffix). NOT checked against a
+    // real log — BG8P4L4K never meets Crimson Heart.
+    std::vector<int> cand;
+    for (size_t i = 0; i < jokers.size(); ++i)
+        if (!jokers[i]->disabled || jokers.size() < 2) cand.push_back((int)i);
     for (auto& j : jokers) j->disabled = false;
-    if (jokers.empty()) { crimsonDisabledJoker = -1; return; }
+    if (cand.empty()) { crimsonDisabledJoker = -1; return; }
+    std::sort(cand.begin(), cand.end(), [&](int a, int b) {
+        return jokers[a]->serial < jokers[b]->serial; });
     crimsonDisabledJoker =
-        rng->randint(keys::kCrimsonHeart() + std::to_string(handsPlayedTotal),
-                     0, (int)jokers.size() - 1);
+        cand[rng->randint(keys::kCrimsonHeart(), 0, (int)cand.size() - 1)];
     jokers[crimsonDisabledJoker]->disabled = true;
 }
 
 void Balatro::rollCeruleanForce() {
     ceruleanForcedCard = -1;
     if (hand.empty()) return;
-    int i = rng->randint(keys::kCeruleanBell() + std::to_string(handsPlayedTotal),
-                         0, (int)hand.size() - 1);
+    // One stream, 'cerulean_bell', with no per-hand suffix (the real log's
+    // key), and pseudorandom_element draws the hand in CREATION order.
+    std::vector<int> order(hand.size());
+    for (size_t k = 0; k < order.size(); ++k) order[k] = (int)k;
+    std::sort(order.begin(), order.end(),
+              [&](int a, int b) { return hand[a]->id < hand[b]->id; });
+    int i = order[rng->randint(keys::kCeruleanBell(), 0, (int)hand.size() - 1)];
     ceruleanForcedCard = hand[i]->id;
     if (!sel.hasCard(i)) {
         if (sel.cards.size() >= 5) sel.cards.pop_back();
@@ -879,7 +1000,9 @@ void Balatro::rollBoss() {
 void Balatro::rerollBoss() {
     spendMoney(10);
     ++bossRerollsThisAnte;
-    if (bossId >= 0) --bossAppearances[bossId];
+    // The boss that is rerolled AWAY keeps its use count (get_new_boss only
+    // ever increments bosses_used), so it is less likely to come back.
+    // (Real log, BG8P4L4K step 802.)
     rollBoss();
     blindGoal = blindRequirement(ante, blindIdx);
 }
@@ -924,11 +1047,15 @@ int Balatro::rollTag() {
 void Balatro::beginAnte() {
     bossId = -1;
     rollBoss();                                    // 1. boss
-    anteVoucher = rollVoucher(keys::voucher(ante));            // 2. voucher
+    // 2. voucher. After a boss it was already drawn when the round ended
+    // (computeCashOut); only the very first ante draws it here.
+    if (!voucherRolledAtRoundEnd) anteVoucher = rollVoucher(keys::voucher(ante));
+    voucherRolledAtRoundEnd = false;
     // 3. two tags: TWO CONSECUTIVE DRAWS from the same key, not resamples
     anteTagA = rollTag();
     anteTagB = rollTag();
-    rng->random(keys::orbitalTag(ante));           // 4. burned call (boss blind)
+    // (The 'orbital' stream is advanced in enterBlindSelect(), 3 times per
+    // ante, when the blind-select screen is first built.)
     shopsThisAnte = 0;
     voucherBought = false;
     bossRerollsThisAnte = 0;
@@ -937,7 +1064,19 @@ void Balatro::beginAnte() {
 
 void Balatro::enterBlindSelect() {
     phase = PHASE_BLIND_SELECT;
-    if (!anteStarted) { anteStarted = true; beginAnte(); }
+    if (!anteStarted) {
+        anteStarted = true;
+        resetRoundTargets();            // run start: Mail / Idol / Castle / Ancient
+        beginAnte();
+    }
+    // The blind-select screen rolls an Orbital Tag hand for each of its three
+    // blinds the first time it is built in an ante (G.GAME.orbital_choices):
+    // three draws from 'orbital', whether or not an Orbital Tag is on offer.
+    // (The pick itself is not modelled yet; the draws keep the stream right.)
+    // Keyed by ante number: after Hieroglyph / Petroglyph the run re-enters
+    // an ante it has already seen, and no new rolls are made for it.
+    if (orbitalRolledAntes.insert(ante).second)
+        for (int i = 0; i < 3; ++i) rng->random(keys::orbitalTag(ante));
     blindGoal = blindRequirement(ante, blindIdx);
     sel = Selection{};
     // the ante's two tags were rolled up front: small gets A, big gets B
@@ -980,9 +1119,11 @@ void Balatro::openShop() {
     // One voucher per ante, rolled in beginAnte(). It PERSISTS across every
     // shop of that ante until purchased — it is not first-shop-only.
     // (beginAnte() clears voucherBought, so a new ante offers a new one.)
-    shopVoucher = voucherBought ? V_NONE : anteVoucher;
+    shopVouchers.clear();
+    if (!voucherBought && anteVoucher != V_NONE) shopVouchers.push_back(anteVoucher);
+    shopVoucher = shopVouchers.empty() ? V_NONE : shopVouchers.front();
     ++shopsThisAnte;
-    int slots = 2 + (ownedVouchers[V_OVERSTOCK] ? 1 : 0);
+    int slots = shopSlots();
     for (int i = 0; i < slots; ++i) rollShopSlot(i);
     // two booster pack offers, own stream
     packOffers.clear();
@@ -997,9 +1138,8 @@ void Balatro::openShop() {
             generatedFirstPack = true;
             p.type = PACK_BUFFOON;
             p.size = PACKSZ_NORMAL;
-            p.cost = 4;
-            if(ownedVouchers[V_LIQUIDATION]) p.cost/=2;
-            else if(ownedVouchers[V_CLEARANCE_SALE]) p.cost=p.cost*3/4;
+            p.baseCost = 4;
+            p.cost = priceOf(p.baseCost);
             packOffers.push_back(p);
             continue;
         }
@@ -1014,16 +1154,17 @@ void Balatro::openShop() {
         }
         p.type = keys::PACK_TABLE[pick].type;
         p.size = keys::PACK_TABLE[pick].size;
-        p.cost = (p.size == PACKSZ_NORMAL) ? 4 : (p.size == PACKSZ_JUMBO ? 6 : 8);
-        if(ownedVouchers[V_LIQUIDATION]) p.cost/=2;
-        else if(ownedVouchers[V_CLEARANCE_SALE]) p.cost=p.cost*3/4;
+        p.baseCost = (p.size == PACKSZ_NORMAL) ? 4 : (p.size == PACKSZ_JUMBO ? 6 : 8);
+        p.cost = priceOf(p.baseCost);
         packOffers.push_back(p);
     }
     broadcast(SHOP_ENTERED, EventData{});
     // pending tags fire on shop entry
     for (size_t i = 0; i < pendingTags.size();) {
         int tag = pendingTags[i];
-        if (tag == TAG_UNCOMMON || tag == TAG_RARE || tag == TAG_COUPON
+        // (Uncommon / Rare Tags are spent in nextShopCard(), when the shop's
+        // card slots are filled; the edition tags in applyEditionTag().)
+        if (tag == TAG_COUPON
             || tag == TAG_VOUCHER || tag == TAG_ECONOMY || tag == TAG_SPEED
             || tag == TAG_HANDY || tag == TAG_GARBAGE) {
             applyTag(tag);
@@ -1045,25 +1186,35 @@ static void packShape(int type, int size, int& count, int& picks) {
     count = 3; picks = 1;
 }
 
-Card Balatro::randomPlayingCard(const std::string& key) {
+Card Balatro::randomPlayingCard(const std::string&) {
+    // A Standard Pack card, exactly as Card:open builds it. Every card of the
+    // pack draws from the SAME five per-ante streams (no per-slot keys):
+    //   stdset<ante>            > 0.6  -> the card is Enhanced
+    //   Enhancedsta<ante>       which enhancement (pool order below)
+    //   frontsta<ante>          ONE draw picks rank and suit together, from
+    //                           the 52 fronts sorted by key (C_2 .. S_T)
+    //   standard_edition<ante>  poll_edition(key, 2, no negative)
+    //   stdseal<ante>           > 0.8  -> has a seal
+    //   stdsealtype<ante>       > .75 Red, > .5 Blue, > .25 Gold, else Purple
+    // Checked against the real log (BG8P4L4K step 62: 9D steel, 3S, TC gold).
     Card c;
-    // real keys; `key` still distinguishes the slot until call order is matched
-    c.rank = rng->randint(keys::cardFront(keys::SRC_STANDARD, ante) + key, 2, 14);
-    c.suit = rng->randint(keys::cardFront(keys::SRC_STANDARD, ante) + key + "s", 0, 3);
-    if (rng->random(keys::cardHasEnhancement(ante) + key) > 0.6) {   // ⚠ rate
+    if (rng->random(keys::cardHasEnhancement(ante)) > 0.6) {
         static const int enh[] = {ENH_BONUS, ENH_MULT, ENH_WILD, ENH_GLASS,
                                   ENH_STEEL, ENH_STONE, ENH_GOLD, ENH_LUCKY};
         c.enhancement = enh[rng->randint(
-            keys::enhancement(keys::SRC_STANDARD, ante) + key, 0, 7)];
+            keys::enhancement(keys::SRC_STANDARD, ante), 0, 7)];
     }
-    double e = rng->random(keys::cardEdition(ante) + key);
-    if (e > 0.988) c.edition = ED_POLY;
-    else if (e > 0.96) c.edition = ED_HOLO;
-    else if (e > 0.92) c.edition = ED_FOIL;
-    double s = rng->random(keys::cardHasSeal(ante) + key);
-    if (s > 0.8) {                                      // ⚠ verify rate
-        static const int seals[] = {SEAL_RED, SEAL_BLUE, SEAL_GOLD, SEAL_PURPLE};
-        c.seal = seals[rng->randint(keys::cardSealType(ante) + key, 0, 3)];
+    static const int SUIT_ORDER[4] = {CLUBS, DIAMONDS, HEARTS, SPADES};
+    static const int RANK_ORDER[13] = {2, 3, 4, 5, 6, 7, 8, 9,
+                                       14, 11, 13, 12, 10};  // A J K Q T
+    int f = rng->randint(keys::cardFront(keys::SRC_STANDARD, ante), 0, 51);
+    c.suit = SUIT_ORDER[f / 13];
+    c.rank = RANK_ORDER[f % 13];
+    c.edition = pollEdition(keys::cardEdition(ante), 2.0, /*noNeg=*/true);
+    if (rng->random(keys::cardHasSeal(ante)) > 0.8) {
+        double t = rng->random(keys::cardSealType(ante));
+        c.seal = t > 0.75 ? SEAL_RED : t > 0.5 ? SEAL_BLUE
+               : t > 0.25 ? SEAL_GOLD : SEAL_PURPLE;
     }
     return c;
 }
@@ -1096,7 +1247,13 @@ void Balatro::createRandomJoker(const char* src) {
     if (pool.empty()) return;
     std::vector<int> taken;
     int p = drawFromPool(keys::jokerByRarity(want, src, ante), pool, taken);
-    if (p >= 0) addJoker(jokerRegistry()[p].make());
+    if (p >= 0) {
+        // create_card polls an edition for EVERY joker it makes, not only
+        // shop ones: key 'edi' .. source .. ante (e.g. 'edijud2').
+        auto j = jokerRegistry()[p].make();
+        j->edition = pollEdition(keys::jokerEdition(src, ante));
+        addJoker(std::move(j));
+    }
 }
 
 void Balatro::copyConsumable(int idx, int edition) {
@@ -1119,7 +1276,11 @@ void Balatro::createJokerOfRarity(int rarity, const char* src) {
     if (pool.empty()) return;
     std::vector<int> taken;
     int p = drawFromPool(keys::jokerByRarity(rarity, src, ante), pool, taken);
-    if (p >= 0) addJoker(jokerRegistry()[p].make());
+    if (p >= 0) {
+        auto j = jokerRegistry()[p].make();
+        j->edition = pollEdition(keys::jokerEdition(src, ante));
+        addJoker(std::move(j));
+    }
 }
 
 // Familiar / Grim / Incantation: destroy 1 random card in hand, add N new
@@ -1155,7 +1316,9 @@ void Balatro::levelUpHand(int handType) {
 void Balatro::grantConsumable(int registryIdx, int edition) {
     auto c = consumableRegistry()[registryIdx].make();
     c->edition = edition;
+    c->cost = priceOf(c->baseCost, c->edition);
     consumables.push_back(std::move(c));
+    if (edition == ED_NEGATIVE) recomputeMods();   // brings its own slot
 }
 
 void Balatro::buyPack(int which) {
@@ -1186,6 +1349,11 @@ void Balatro::buyPack(int which) {
             pc.registryIdx = drawFromPool(
                 keys::jokerByRarity(want, keys::SRC_BUFFOON, ante),
                 pool, takenJ);
+            pc.edition = pollEdition(keys::jokerEdition(keys::SRC_BUFFOON, ante));
+            pc.serial = nextSerial++;
+            if (pc.registryIdx >= 0
+                && jokerRegistry()[pc.registryIdx].name == "To Do List")
+                pc.creationRoll = rollToDoHand(-1);
         } else {
             pc.kind = 0;
             int wantKind = (p.type == PACK_ARCANA) ? 0
@@ -1193,12 +1361,52 @@ void Balatro::buyPack(int which) {
             const char* src = (wantKind == 0) ? keys::SRC_ARCANA
                             : (wantKind == 1) ? keys::SRC_CELESTIAL
                                               : keys::SRC_SPECTRAL;
-            std::string kk = (wantKind == 0) ? keys::tarot(src, ante)
-                           : (wantKind == 1) ? keys::planet(src, ante)
-                                             : keys::spectral(src, ante);
-            std::vector<int> pool = orderedConsumablePool(wantKind);
-            if (pool.empty()) pool = orderedConsumablePool(0);
-            pc.registryIdx = drawFromPool(kk, pool, takenC, true);
+            // Omen Globe: each Arcana card has a 20% chance to be a Spectral
+            // card instead (key 'omen_globe', source 'ar2').
+            if (p.type == PACK_ARCANA && ownedVouchers[V_OMEN_GLOBE]
+                && rng->random("omen_globe") > 0.8) {
+                wantKind = 2; src = "ar2";
+            }
+            int forced = -1;
+            // Telescope: the FIRST Celestial card is the planet of the most
+            // played hand (ties go to the stronger hand; none played -> no
+            // effect). A forced card makes no soul roll and no pool draw.
+            if (p.type == PACK_CELESTIAL && ownedVouchers[V_TELESCOPE] && i == 0) {
+                int best = -1, tally = 0;
+                for (int h = NUM_HAND_TYPES - 1; h >= 0; --h)
+                    if (handVisible[h] && handPlayCount[h] > tally) {
+                        best = h; tally = handPlayCount[h];
+                    }
+                if (best >= 0) forced = planetForHand(best);
+            }
+            if (forced < 0) {
+                // create_card's "soulable" pre-roll, pack cards only: 0.3% for
+                // The Soul (Tarot / Spectral) and for Black Hole (Planet /
+                // Spectral), key 'soul_' .. type .. ante. A Spectral card
+                // rolls twice on the same key. Skipped while one already
+                // exists (unless Showman).
+                const char* typeName = wantKind == 0 ? "Tarot"
+                                     : wantKind == 1 ? "Planet" : "Spectral";
+                std::string sk = keys::soul(typeName, ante);
+                int soulIdx = consumableIndex("The Soul");
+                int holeIdx = consumableIndex("Black Hole");
+                if ((wantKind == 0 || wantKind == 2) && soulIdx >= 0
+                    && (mods.allowDuplicates || consumableAvailable(soulIdx))
+                    && rng->random(sk) > 0.997) forced = soulIdx;
+                if ((wantKind == 1 || wantKind == 2) && holeIdx >= 0
+                    && (mods.allowDuplicates || consumableAvailable(holeIdx))
+                    && rng->random(sk) > 0.997) forced = holeIdx;
+            }
+            if (forced >= 0) {
+                pc.registryIdx = forced;
+            } else {
+                std::string kk = (wantKind == 0) ? keys::tarot(src, ante)
+                               : (wantKind == 1) ? keys::planet(src, ante)
+                                                 : keys::spectral(src, ante);
+                std::vector<int> pool = orderedConsumablePool(wantKind);
+                if (pool.empty()) pool = orderedConsumablePool(0);
+                pc.registryIdx = drawFromPool(kk, pool, takenC, true);
+            }
         }
         packContents.push_back(pc);
     }
@@ -1232,8 +1440,16 @@ void Balatro::pickPackCard(int i) {
     else if (pc.kind == 1) {
         auto j = jokerRegistry()[pc.registryIdx].make();
         j->edition = pc.edition;
+        j->serial = pc.serial;
+        j->setCreationRoll(pc.creationRoll);
         addJoker(std::move(j));
-    } else                 addCard(pc.card);
+    } else {
+        // A picked playing card joins the deck at the BOTTOM (a deck-type
+        // area emplaces at index 1). Seen in the real log: 52 -> 53 cards,
+        // new card at index 0, everything else unchanged.
+        Card& ref = addCard(pc.card);
+        drawPile.insert(drawPile.begin(), &ref);
+    }
     if (--packPicksLeft <= 0) skipPack();
 }
 
@@ -1255,7 +1471,9 @@ void Balatro::useConsumableNow(std::unique_ptr<Consumable> con) {
         if (consumableRegistry()[i].name == con->name) { idx = (int)i; break; }
     if (con->name != "The Fool" && (con->kind == 0 || con->kind == 1))
         lastTarotIdx = idx;
+    usingConsumableIdx = idx;
     con->use(*this);                      // the card is already "gone"
+    usingConsumableIdx = -1;
     EventData ev{}; ev.consumableId = con->kind;
     broadcast(CONSUMABLE_USED, ev);
 }
@@ -1263,7 +1481,12 @@ void Balatro::useConsumableNow(std::unique_ptr<Consumable> con) {
 void Balatro::skipPack() {
     bool wasSkippedWhole = (packPicksLeft > 0);
     if (dealtForPack) {                 // return the cards dealt for the pack
-        for (Card* c : hand) drawPile.push_back(c);
+        // draw_from_hand_to_deck: the hand is emptied front-first and every
+        // card is inserted at the BOTTOM of the deck (a deck-type area
+        // emplaces at index 1), so the last hand card ends up bottom-most.
+        // A second Arcana / Spectral pack in the same shop therefore deals
+        // the NEXT cards, not the same ones again.
+        for (Card* c : hand) drawPile.insert(drawPile.begin(), c);
         hand.clear();
         sel = Selection{};
         dealtForPack = false;
@@ -1288,13 +1511,15 @@ void Balatro::applyTag(int tag) {
             it.kind = 0;
             it.registryIdx = pool[rng->randint(keys::kTagJoker(want, ante),
                                                0, (int)pool.size() - 1)];
+            it.baseCost = jokerRegistry()[it.registryIdx].cost;
             it.cost = 0;                      // free
+            it.couponed = true;
             shop.push_back(it);
         }
         break; }
     case TAG_COUPON: {
-        for (auto& it : shop) it.cost = 0;
-        for (auto& p : packOffers) p.cost = 0;
+        for (auto& it : shop) { it.cost = 0; it.couponed = true; }
+        for (auto& p : packOffers) { p.cost = 0; p.couponed = true; }
         break; }
     case TAG_ECONOMY: {
         int gain = money > 0 ? money : 0;
@@ -1304,9 +1529,16 @@ void Balatro::applyTag(int tag) {
     case TAG_SPEED:   { addMoney(5 * blindsSkipped); break; }
     case TAG_HANDY:   { addMoney(1 * handsPlayedTotal); break; }
     case TAG_GARBAGE: { addMoney(1 * unusedDiscardsThisRun); break; }
-    case TAG_VOUCHER: shopVoucher =
-                          rollVoucher("tagvoucher" + std::to_string(ante));
-                      break;
+    case TAG_VOUCHER: {
+        // Each Voucher Tag ADDS a voucher to this shop (it does not replace
+        // the ante's own one). Stream 'Voucher_fromtag', no ante number;
+        // vouchers already on offer are excluded (see voucherInPool).
+        int v = rollVoucher(keys::voucherFromTag());
+        // shown AFTER the ante's own voucher, in the order the tags fired
+        // (real log, BG8P4L4K step 962)
+        shopVouchers.push_back(v);
+        shopVoucher = shopVouchers.front();
+        break; }
     case TAG_DOUBLE:  /* duplicates the next tag — handled at queue time */ break;
     default: break;
     }
@@ -1342,6 +1574,12 @@ int Balatro::drawFromPool(const std::string& key,
         // pool flags first: Showman does NOT unlock a flag-gated joker
         if (!isConsumablePool && !jokerInPool(i)) return true;
         if (mods.allowDuplicates) return false;                     // Showman
+        // G.GAME.used_jokers: a card that already EXISTS anywhere — owned,
+        // sitting in the shop, or lying in the open pack — cannot be made
+        // again. (This is why a pack never shows the planet that is in the
+        // shop.)
+        if (isConsumablePool ? !consumableAvailable(i) : !jokerAvailable(i))
+            return true;
         return std::find(taken.begin(), taken.end(), i) != taken.end();
     };
     int resampleNum = 1;
@@ -1352,6 +1590,75 @@ int Balatro::drawFromPool(const std::string& key,
     }
     if (!mods.allowDuplicates) taken.push_back(idx);
     return idx;
+}
+
+void Balatro::applyEditionTag(ShopItem& item) {
+    // Edition tags (Negative / Foil / Holographic / Polychrome): the first
+    // shop joker that comes up WITHOUT an edition gets the tag's edition
+    // and is free. The tag is held until that happens — through rerolls
+    // and later shops. (Real log, BG8P4L4K step 1681: Matador rolled
+    // Holographic and was skipped; Fortune Teller became Negative, $0.)
+    if (item.kind != 0 || item.edition != ED_NONE) return;
+    for (size_t ti = 0; ti < pendingTags.size(); ++ti) {
+        int ed = pendingTags[ti] == TAG_NEGATIVE    ? ED_NEGATIVE
+               : pendingTags[ti] == TAG_FOIL        ? ED_FOIL
+               : pendingTags[ti] == TAG_HOLOGRAPHIC ? ED_HOLO
+               : pendingTags[ti] == TAG_POLYCHROME  ? ED_POLY : ED_NONE;
+        if (ed == ED_NONE) continue;
+        item.edition = ed;
+        item.couponed = true;
+        pendingTags.erase(pendingTags.begin() + ti);
+        return;
+    }
+}
+
+// create_card_for_shop: before rolling a normal card, every held tag gets a
+// chance to supply the card for THIS slot. An Uncommon / Rare Tag makes a
+// free joker of that rarity here — it takes the slot, it is not an extra
+// card, and the slot's normal roll (cdt, rarity, ...) is never made.
+//   create_card('Joker', area, nil, 0.9 | 1, nil, nil, nil, 'uta' | 'rta')
+// so: no rarity roll, pool stream Joker2uta<ante> / Joker3rta<ante>, then
+// an edition roll on ediuta<ante> / edirta<ante>, then edition tags.
+// A Rare Tag does nothing (and stays held) while every rare joker is owned.
+// NOT checked against a real log: BG8P4L4K never skips onto one of these
+// tags. Written from the game's code and from Siddharth's description.
+ShopItem Balatro::nextShopCard() {
+    for (size_t ti = 0; ti < pendingTags.size(); ++ti) {
+        const int tag = pendingTags[ti];
+        if (tag != TAG_UNCOMMON && tag != TAG_RARE) continue;
+        const int rarity = (tag == TAG_UNCOMMON) ? 2 : 3;
+        const char* src = (tag == TAG_UNCOMMON) ? keys::SRC_UNCOMMON_TAG
+                                                : keys::SRC_RARE_TAG;
+        std::vector<int> pool = orderedJokerPool(rarity);
+        if (pool.empty()) continue;
+        if (tag == TAG_RARE) {
+            int owned = 0;
+            std::vector<std::string> seen;
+            for (auto& j : jokers) {
+                if (j->pendingDestroy || j->rarity != 3) continue;
+                if (std::find(seen.begin(), seen.end(), j->name) != seen.end()) continue;
+                seen.push_back(j->name); ++owned;
+            }
+            if ((int)pool.size() <= owned) continue;      // tag waits
+        }
+        std::vector<int> taken;
+        int idx = drawFromPool(keys::jokerByRarity(rarity, src, ante), pool, taken);
+        if (idx < 0) continue;
+        ShopItem item;
+        item.kind = 0;
+        item.registryIdx = idx;
+        item.serial = nextSerial++;
+        if (jokerRegistry()[idx].name == "To Do List")
+            item.creationRoll = rollToDoHand(-1);
+        item.baseCost = jokerRegistry()[idx].cost;
+        item.edition = pollEdition(keys::jokerEdition(src, ante));
+        pendingTags.erase(pendingTags.begin() + ti);
+        applyEditionTag(item);
+        item.couponed = true;                 // free
+        item.cost = 0;
+        return item;
+    }
+    return nextShopItem();
 }
 
 // next_shop_item(): draw the NEXT item from this ante's shop queue.
@@ -1368,7 +1675,14 @@ int Balatro::drawFromPool(const std::string& key,
 // "_resample3", ... on the same key.
 ShopItem Balatro::nextShopItem() {
     ShopItem item;
-    double total = keys::RATE_JOKER + keys::RATE_TAROT + keys::RATE_PLANET;
+    // Tarot / Planet Merchant raise that type's rate to 9.6, Tycoon to 32.
+    const double tarotRate  = ownedVouchers[V_TAROT_TYCOON] ? 32.0
+                            : ownedVouchers[V_TAROT_MERCHANT] ? 9.6
+                            : keys::RATE_TAROT;
+    const double planetRate = ownedVouchers[V_PLANET_TYCOON] ? 32.0
+                            : ownedVouchers[V_PLANET_MERCHANT] ? 9.6
+                            : keys::RATE_PLANET;
+    double total = keys::RATE_JOKER + tarotRate + planetRate;
     double roll = rng->random(keys::cardType(ante)) * total;
 
     if (roll < keys::RATE_JOKER) {
@@ -1383,33 +1697,37 @@ ShopItem Balatro::nextShopItem() {
         for (int attempt = 0; attempt < 20; ++attempt) {
             idx = pool[rng->randint(keys::resample(k, attempt),
                                     0, (int)pool.size() - 1)];
+            // Pool gates come FIRST: Showman lifts the no-duplicates rule,
+            // not the Gros Michel / Cavendish flag or the enhancement gates.
+            // (Real log, BG8P4L4K step 783: with Showman owned the shop
+            // still resampled past Cavendish.)
+            if (!jokerInPool(idx)) continue;
             if (mods.allowDuplicates) break;          // Showman
             if (!jokerAvailable(idx)) continue;       // duplicate -> resample
             break;
         }
         item.registryIdx = idx;
-        item.cost = jokerRegistry()[idx].cost;
-        double e = rng->random(keys::jokerEdition(keys::SRC_SHOP, ante));
-        if (e > keys::ED_NEG)       item.edition = ED_NEGATIVE;
-        else if (e > keys::ED_POLY) item.edition = ED_POLY;
-        else if (e > keys::ED_HOLO) item.edition = ED_HOLO;
-        else if (e > keys::ED_FOIL) item.edition = ED_FOIL;
+        item.serial = nextSerial++;
+        if (jokerRegistry()[idx].name == "To Do List")
+            item.creationRoll = rollToDoHand(-1);     // rolled on sight
+        item.baseCost = jokerRegistry()[idx].cost;
+        item.edition = pollEdition(keys::jokerEdition(keys::SRC_SHOP, ante));
+        applyEditionTag(item);
     } else {
         item.kind = 1;
-        int wantKind = (roll < keys::RATE_JOKER + keys::RATE_TAROT) ? 0 : 1;
+        int wantKind = (roll < keys::RATE_JOKER + tarotRate) ? 0 : 1;
         std::vector<int> pool = orderedConsumablePool(wantKind);
         if (pool.empty()) pool = orderedConsumablePool(0);
         std::string k = wantKind == 0 ? keys::tarot(keys::SRC_SHOP, ante)
                                       : keys::planet(keys::SRC_SHOP, ante);
-        std::vector<int> taken;
-        for (size_t s = 0; s < shop.size(); ++s)
-            if (!shop[s].sold && shop[s].kind == 1) taken.push_back(shop[s].registryIdx);
+        std::vector<int> taken;           // existence is checked in drawFromPool
         int idx = drawFromPool(k, pool, taken, /*consumables=*/true);
         item.registryIdx = idx;
-        item.cost = consumableRegistry()[idx].cost;
+        item.baseCost = consumableRegistry()[idx].cost;
     }
-    if(ownedVouchers[V_LIQUIDATION]) item.cost=item.cost/2;
-    else if(ownedVouchers[V_CLEARANCE_SALE]) item.cost=item.cost*3/4;
+    item.cost = item.couponed ? 0 : priceOf(item.baseCost, item.edition);
+    if (item.kind == 1 && mods.planetsFree
+        && consumableRegistry()[item.registryIdx].kind == 1) item.cost = 0;  // Astronomer
     return item;
 }
 
@@ -1422,6 +1740,8 @@ bool Balatro::jokerAvailable(int registryIdx) const {
     for (auto& j : jokers) if (j->name == nm) return false;
     for (auto& s : shop)
         if (!s.sold && s.kind == 0 && s.registryIdx == registryIdx) return false;
+    for (auto& pc : packContents)
+        if (!pc.taken && pc.kind == 1 && pc.registryIdx == registryIdx) return false;
     return true;
 }
 
@@ -1432,6 +1752,21 @@ bool Balatro::jokerInPool(int registryIdx) const {
     const std::string& nm = jokerRegistry()[registryIdx].name;
     if (nm == "Gros Michel") return !grosMichelExtinct;   // no_pool_flag
     if (nm == "Cavendish")   return  grosMichelExtinct;   // yes_pool_flag
+    // enhancement_gate: these five only enter the pool while the deck holds
+    // at least one card with their enhancement (get_current_pool). Seen in
+    // the real log: a shop reroll resampled past Glass Joker with no Glass
+    // card in the deck.
+    int gate = -1;
+    if      (nm == "Glass Joker")   gate = ENH_GLASS;
+    else if (nm == "Steel Joker")   gate = ENH_STEEL;
+    else if (nm == "Stone Joker")   gate = ENH_STONE;
+    else if (nm == "Lucky Cat")     gate = ENH_LUCKY;
+    else if (nm == "Golden Ticket") gate = ENH_GOLD;
+    if (gate >= 0) {
+        for (const Card& c : deck)
+            if (!c.destroyed && c.enhancement == gate) return true;
+        return false;
+    }
     return true;
 }
 
@@ -1440,12 +1775,67 @@ bool Balatro::consumableAvailable(int registryIdx) const {
     for (auto& c : consumables) if (c->name == nm) return false;
     for (auto& s : shop)
         if (!s.sold && s.kind == 1 && s.registryIdx == registryIdx) return false;
+    for (auto& pc : packContents)
+        if (!pc.taken && pc.kind == 0 && pc.registryIdx == registryIdx) return false;
+    if (registryIdx == usingConsumableIdx) return false;   // still resolving
     return true;
+}
+
+bool Consumable::isHeld(const Balatro& g) const {
+    for (auto& c : g.consumables) if (c.get() == this) return true;
+    return false;
+}
+
+int Balatro::consumableIndex(const std::string& nm) const {
+    for (size_t i = 0; i < consumableRegistry().size(); ++i)
+        if (consumableRegistry()[i].name == nm) return (int)i;
+    return -1;
+}
+
+int Balatro::planetForHand(int handType) const {
+    static const char* const PLANET[NUM_HAND_TYPES] = {
+        "Pluto", "Mercury", "Uranus", "Venus", "Saturn", "Jupiter", "Earth",
+        "Mars", "Neptune", "Planet X", "Ceres", "Eris"};
+    if (handType < 0 || handType >= NUM_HAND_TYPES) return -1;
+    return consumableIndex(PLANET[handType]);
+}
+
+int Balatro::priceOf(int base, int edition) const {
+    double v = (base + editionSurcharge(edition) + 0.5)
+             * (100 - discountPercent()) / 100.0;
+    int c = (int)std::floor(v);
+    return c < 1 ? 1 : c;
+}
+
+void Balatro::refreshCosts() {
+    for (auto& it : shop) {
+        if (it.sold || it.registryIdx < 0) continue;
+        it.cost = it.couponed ? 0 : priceOf(it.baseCost, it.edition);
+        if (it.kind == 1 && mods.planetsFree
+            && consumableRegistry()[it.registryIdx].kind == 1) it.cost = 0;
+    }
+    for (auto& p : packOffers)
+        if (!p.taken) {
+            p.cost = p.couponed ? 0 : priceOf(p.baseCost);
+            if (mods.planetsFree && p.type == PACK_CELESTIAL) p.cost = 0;
+        }
+    for (auto& j : jokers)      j->cost = priceOf(j->baseCost, j->edition);
+    for (auto& c : consumables) c->cost = priceOf(c->baseCost, c->edition);
+}
+
+int Balatro::pollEdition(const std::string& key, double mod, bool noNeg) {
+    const double e = rng->random(key);
+    const double rate = editionRate();
+    if (e > 1 - 0.003 * mod && !noNeg)  return ED_NEGATIVE;
+    if (e > 1 - 0.006 * rate * mod)     return ED_POLY;
+    if (e > 1 - 0.02  * rate * mod)     return ED_HOLO;
+    if (e > 1 - 0.04  * rate * mod)     return ED_FOIL;
+    return ED_NONE;
 }
 
 void Balatro::rollShopSlot(int i) {
     if ((int)shop.size() <= i) shop.resize(i + 1);
-    shop[i] = nextShopItem();
+    shop[i] = nextShopCard();
 }
 
 void Balatro::buyShopItem(int slot) {
@@ -1454,11 +1844,14 @@ void Balatro::buyShopItem(int slot) {
     if (it.kind == 0) {
         auto j = jokerRegistry()[it.registryIdx].make();
         j->edition = it.edition;
+        j->serial = it.serial;
+        j->setCreationRoll(it.creationRoll);
         EventData ev{}; ev.joker = j.get();
         addJoker(std::move(j));
         broadcast(CARD_BOUGHT, ev);
     } else {
         auto con = consumableRegistry()[it.registryIdx].make();
+        con->cost = priceOf(con->baseCost, con->edition);
         if ((int)consumables.size() < mods.consumableSlots) {
             consumables.push_back(std::move(con));
         } else {
@@ -1471,22 +1864,40 @@ void Balatro::buyShopItem(int slot) {
 }
 
 void Balatro::buyVoucher() {
-    if(!ownedVouchers[V_CLEARANCE_SALE]) spendMoney(10);
-    else if(!ownedVouchers[V_LIQUIDATION]) spendMoney(7);
-    else spendMoney(5);
+    spendMoney(priceOf(10));              // every voucher has base cost 10
+    const int bought = shopVoucher;
     ownedVouchers[shopVoucher] = true;
     applyVouchers();
-    voucherBought = true;
-    shopVoucher = V_NONE;
+    refreshCosts();                       // a discount reprices what is on sale NOW
+    if (bought == V_HIEROGLYPH || bought == V_PETROGLYPH) {
+        // ease_ante(-1), on the spot: the rest of this shop and everything
+        // after it draws from the PREVIOUS ante's streams and the blinds
+        // shrink back. The boss, tags and voucher already rolled stay.
+        // (-1 hand / -1 discard is applied in recomputeMods.)
+        --ante;
+    }
+    if (bought == V_OVERSTOCK || bought == V_OVERSTOCK_PLUS) {
+        // change_shop_size(+1): the shop is refilled on the spot, up to the
+        // NEW slot count — so every slot emptied by a purchase comes back
+        // too, not just the one new slot. (Real log, step 392: both cards
+        // had been bought, Overstock produced three new ones.)
+        shop.erase(std::remove_if(shop.begin(), shop.end(),
+                                  [](const ShopItem& it) { return it.sold; }),
+                   shop.end());
+        while ((int)shop.size() < shopSlots()) shop.push_back(nextShopCard());
+    }
+    // Only the ante's own voucher counts as "bought for this ante"; a tag
+    // voucher is simply gone.
+    if (bought == anteVoucher && !voucherBought) voucherBought = true;
+    shopVouchers.erase(std::remove(shopVouchers.begin(), shopVouchers.end(), bought),
+                       shopVouchers.end());
+    shopVoucher = shopVouchers.empty() ? V_NONE : shopVouchers.front();
 }
 
 void Balatro::applyVouchers() {
-    // vouchers write into PassiveMods alongside jokers (spec §6)
+    // vouchers write into PassiveMods alongside jokers (spec §6); the list
+    // lives in recomputeMods() so it survives every later recompute.
     recomputeMods();
-    if (ownedVouchers[V_SEED_MONEY]) mods.interestCap = 10;
-    if (ownedVouchers[V_GRABBER])    mods.hands += 1;
-    if (ownedVouchers[V_WASTEFUL])   mods.discards += 1;
-    if (ownedVouchers[V_PAINT_BRUSH]) mods.handSize += 1;
 }
 
 // A voucher slot is available to be drawn iff it is not already owned this
@@ -1497,6 +1908,9 @@ void Balatro::applyVouchers() {
 bool Balatro::voucherInPool(int id) const {
     if (id <= 0 || id >= NUM_VOUCHERS) return false;
     if (ownedVouchers[id]) return false;            // already taken -> UNAVAILABLE
+    // a voucher already on offer in this shop cannot be drawn again
+    if (std::find(shopVouchers.begin(), shopVouchers.end(), id) != shopVouchers.end())
+        return false;
     bool isUpgrade = (id % 2 == 0);                 // V_OVERSTOCK_PLUS=2, etc.
     if (isUpgrade && !ownedVouchers[id - 1]) return false;  // base not owned
     return true;
@@ -1536,12 +1950,21 @@ void Balatro::rerollShop() {
     // exactly like the real game (a bought slot does not stay blank across a
     // reroll). nextShopItem() returns a fresh ShopItem with sold=false, so
     // the assignment also clears the old slot's sold flag.
-    for (size_t i = 0; i < shop.size(); ++i)
-        shop[i] = nextShopItem();
+    // The old cards are REMOVED before any new one is made, so a card that
+    // was just on sale may come straight back. (Rolling slot by slot with the
+    // old cards still in place made them "already exist" and forced a
+    // resample the real game never does — real log, step 379.)
+    // A reroll always refills to the full slot count (joker_max), however
+    // many cards had been bought.
+    shop.clear();
+    const int slots = shopSlots();
+    for (int i = 0; i < slots; ++i) shop.push_back(nextShopCard());
 }
 
 void Balatro::leaveShop() {
     broadcast(SHOP_EXITED, EventData{});
+    shopVouchers.clear();               // unsold tag vouchers do not come back
+    shopVoucher = V_NONE;
     // blindIdx / ante already advanced in confirmCashOut()
     enterBlindSelect();
 }
@@ -1570,6 +1993,10 @@ const Balatro::CashOut& Balatro::computeCashOut(int blindIdx) {
     // 1. blind reward
     static const int reward[4] = {3, 4, 5, 8};   // small/big/boss/showdown
     int bi = blindIdx < 0 ? 0 : (blindIdx > 3 ? 3 : blindIdx);
+    // A showdown boss (Violet Vessel, Verdant Leaf, ...) pays $8, not $5.
+    // Callers pass blindIdx 2 for every boss, so look at the boss itself.
+    // Real log, BG8P4L4K step 483: Violet Vessel paid $8.
+    if (bi == 2 && bossId >= 0 && BOSS_DEFS[bossId].showdown) bi = 3;
     co.blindReward = reward[bi];
     addMoney(co.blindReward);
 
@@ -1592,10 +2019,21 @@ const Balatro::CashOut& Balatro::computeCashOut(int blindIdx) {
         int N = 1 + scoring.retriggers;
         for (int t = 0; t < N; ++t) {
             if (c2->enhancement == ENH_GOLD) co.goldCards += 3;
-            if (c2->seal == SEAL_BLUE) { /* TODO: create a planet card */ }
+            if (c2->seal == SEAL_BLUE
+                && (int)consumables.size() < mods.consumableSlots) {
+                // Blue Seal: the Planet of the LAST HAND PLAYED, if there is
+                // room (Card:get_end_of_round_effect). The key is forced, so
+                // no RNG is drawn. Real log, step 326: Two Pair -> Uranus.
+                int p = planetForHand(scoring.handType);
+                if (p >= 0) grantConsumable(p);
+            }
         }
     }
-    addMoney(co.goldCards);
+    // Held Gold cards pay IMMEDIATELY (ease_dollars in end_round), before
+    // the cash-out screen exists: the money is in the wallet on that screen
+    // and it counts towards interest. Real log, BG8P4L4K step 460: $60 ->
+    // $63 on entering the cash-out screen with one Gold card held.
+    money += co.goldCards;
 
     // 2c. END-OF-ROUND DECK COLLECTION (state_events.lua end_round, AFTER
     // the held-in-hand pass above and BEFORE the round-eval joker money):
@@ -1622,6 +2060,24 @@ const Balatro::CashOut& Balatro::computeCashOut(int blindIdx) {
     broadcast(ROUND_END, EventData{});
     sweepJokers();                       // Popcorn / Gros Michel may die here
     co.jokerTotal = pendingPayout_ - beforeJokers;
+
+    // 3b. THE ANTE GOES UP HERE, when the boss falls — not on the Cash Out
+    // button (end_round: ease_ante runs before the round-eval screen). The
+    // real log shows ante N+1 on the cash-out screen after a boss, and a
+    // consumable used on that screen draws from the NEW ante's streams.
+    if (this->blindIdx == 2) {
+        ++ante;
+        for (Card& c : deck) c.playedThisAnte = false;
+        // The next ante's voucher is drawn right here too (stream
+        // Voucher<new ante>), not on the Cash Out button.
+        anteVoucher = rollVoucher(keys::voucher(ante));
+        voucherRolledAtRoundEnd = true;
+    }
+    // 3c. Mail / Idol / Castle / Ancient targets for the NEXT round are rolled
+    // now, from the deck as it stands at the end of this round (and with
+    // the new ante's key after a boss). Cards bought in the shop afterwards
+    // cannot be picked.
+    resetRoundTargets();
 
     // 4. Investment Tag (boss blinds only)
     if (investmentTagPending && bi >= 2) {
@@ -1668,9 +2124,7 @@ void Balatro::confirmCashOut() {
     // exactly what the post-boss shop shows in the reference run.
     if (blindIdx == 2) {
         broadcast(BOSS_DEFEATED, EventData{});
-        ++ante;
-        blindIdx = 0;
-        for (Card& c : deck) c.playedThisAnte = false;
+        blindIdx = 0;                   // (ante already advanced at round end)
         beginAnte();
     } else {
         ++blindIdx;
@@ -1712,12 +2166,16 @@ BigNum Balatro::blindRequirement(int a, int bIdx) const {
         double inner = 1.6 + std::pow(0.75 * k, 1.0 + 0.2 * k);
         baseAmt = tbl[8] * std::pow(inner, k);
         if (std::isfinite(baseAmt) && baseAmt > 0) {
-            // TRUNCATE to two significant digits (not round-to-nearest).
-            // Verified against the wiki's published table: antes 9/10/11 are
-            // 110k / 560k / 7.2e6, which only match with flooring.
-            double mag = std::floor(std::log10(baseAmt));
-            double f = std::pow(10.0, mag - 1);
-            baseAmt = std::floor(baseAmt / f) * f;
+            // get_blind_amount, operation for operation, so the double comes
+            // out bit-identical:
+            //   amount = math.floor(a*(b+(k*c)^d)^c)
+            //   amount = amount - amount % (10^math.floor(math.log10(amount)-1))
+            // i.e. TRUNCATE to two significant digits. (floor(x/f)*f is the
+            // same number on paper but lands one ulp off at ante 18:
+            // 1.8399999999999997e31 instead of the game's 1.84e31.)
+            baseAmt = std::floor(baseAmt);
+            double f = std::pow(10.0, std::floor(std::log10(baseAmt) - 1.0));
+            baseAmt = baseAmt - std::fmod(baseAmt, f);
         }
     }
     // blind multiplier: small 1x, big 1.5x, boss 2x — overridden by the

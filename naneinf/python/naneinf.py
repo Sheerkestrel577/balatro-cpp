@@ -129,12 +129,26 @@ _boss_name      = _sig("nf_boss_name", ctypes.c_char_p, ctypes.c_int)
 _hand_name      = _sig("nf_hand_name", ctypes.c_char_p, ctypes.c_int)
 
 NUM_ACTIONS = _num_actions()
+# scratch buffer for nf_hand / nf_deck / nf_jokers ...: 5 ints per deck card,
+# 7 per hand card. 1024 ints only fitted a 204-card deck.
+_INT_BUF = 1 << 15
 OBS_SIZE = _obs_size()
 
 # --------------------------------------------------------------------------
 # constants (mirror balatro.hpp)
 # --------------------------------------------------------------------------
-MAX_HAND, MAX_JOKERS, MAX_CONSUMABLES, MAX_SHOP = 12, 10, 4, 6
+# Read from the library, not typed in here: every action id below is computed
+# from these four numbers, so a stale copy silently points every action after
+# the card toggles at the wrong thing. (That happened when balatro.hpp went
+# from 12/10/4/6 to 128/48/96/6.)
+if hasattr(_lib, "nf_caps"):
+    _caps = (ctypes.c_int32 * 4)()
+    _lib.nf_caps.restype = None
+    _lib.nf_caps.argtypes = [_i32p]
+    _lib.nf_caps(_caps)
+    MAX_HAND, MAX_JOKERS, MAX_CONSUMABLES, MAX_SHOP = (int(v) for v in _caps)
+else:                                   # library older than nf_caps
+    MAX_HAND, MAX_JOKERS, MAX_CONSUMABLES, MAX_SHOP = 12, 10, 4, 6
 
 class Action:
     """Action ids. Indexed families are BASE + index."""
@@ -194,7 +208,7 @@ class Balatro:
         self._h = _new((seed or "").encode())
         self._legal_buf = (ctypes.c_int32 * NUM_ACTIONS)()
         self._obs_buf = (ctypes.c_float * OBS_SIZE)()
-        self._int_buf = (ctypes.c_int32 * 1024)()
+        self._int_buf = (ctypes.c_int32 * _INT_BUF)()
 
     def __del__(self):
         h = getattr(self, "_h", None)
@@ -211,7 +225,7 @@ class Balatro:
         g._h = h
         g._legal_buf = (ctypes.c_int32 * NUM_ACTIONS)()
         g._obs_buf = (ctypes.c_float * OBS_SIZE)()
-        g._int_buf = (ctypes.c_int32 * 1024)()
+        g._int_buf = (ctypes.c_int32 * _INT_BUF)()
         return g
 
     def clone(self) -> "Balatro":

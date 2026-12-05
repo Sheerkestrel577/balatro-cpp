@@ -40,6 +40,7 @@ inline const char* SRC_PURPLE_SEAL = "8ba";   // yes, same as 8 Ball (game quirk
 inline const char* SRC_SOUL        = "sou";
 inline const char* SRC_RIFF_RAFF   = "rif";
 inline const char* SRC_CARTOMANCER = "car";
+inline const char* SRC_HALLUCINATION = "hal";   // Tarothal<ante> (real log)
 inline const char* SRC_NONE        = "";
 
 inline std::string A(int ante) { return std::to_string(ante); }
