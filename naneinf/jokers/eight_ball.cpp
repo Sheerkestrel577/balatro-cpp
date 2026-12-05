@@ -9,7 +9,7 @@ public:
     void interact(Balatro& g, int type, const EventData& ev, bool) override {
         if (type != CARD_SCORED) return;
         if (ev.card->rank != 8) return;
-        if (g.chance(keys::k8Ball(), 1, 4))                         // ⚠ verify
+        if (g.chance(keys::k8Ball(), 1, 4))
             g.createRandomConsumables(0, 1, keys::SRC_8BALL);
     }
 };

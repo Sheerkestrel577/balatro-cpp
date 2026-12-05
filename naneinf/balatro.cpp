@@ -756,7 +756,7 @@ void Balatro::discardSelected() {
     broadcast(DISCARD, ev);                       // per ACTION
     for (Card* c : gone) {                        // per CARD
         ++cardsDiscardedThisRound;
-        if (c->seal == SEAL_PURPLE) { /* TODO: create a tarot */ }
+        if (c->seal == SEAL_PURPLE && !isDebuffed(*c)) {createRandomConsumables(0, 1, keys::SRC_8BALL);}
         EventData ce{}; ce.card = c;
         broadcast(CARD_DISCARDED, ce);
         discardPile.push_back(c);
