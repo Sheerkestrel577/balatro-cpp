@@ -109,7 +109,7 @@ struct ShopItem {
 // ---- interaction layer ----
 // Caps are fixed so the AI's action space is fixed-width; illegal indices
 // are masked per-state rather than resized.
-enum { MAX_HAND = 12, MAX_JOKERS = 10, MAX_CONSUMABLES = 4, MAX_SHOP = 6 };
+enum { MAX_HAND = 128, MAX_JOKERS = 48, MAX_CONSUMABLES = 96, MAX_SHOP = 6 };
 
 // The player's cursor. Consumable targeting reads `cards` directly, so
 // "Death with exactly 2 selected" needs no separate targeting mechanism.

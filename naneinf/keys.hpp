@@ -81,7 +81,7 @@ inline std::string shopPack(int a)   { return std::string("shop_pack") + A(a); }
 inline std::string tag(int a)        { return std::string("Tag") + A(a); }
 inline std::string voucher(int a)    { return std::string("Voucher") + A(a); }
 inline std::string voucherFromTag() { return "Voucher_fromtag"; }
-inline std::string orbitalTag(int a) { return std::string("orbital") + A(a); }
+inline std::string orbitalTag(int a) { return std::string("orbital"); }
 inline std::string shuffle(int a)    { return std::string("nr") + A(a); }
 // Pressing the Cash Out button reshuffles the deck (button_callbacks.lua
 // G.FUNCS.cash_out): G.deck:shuffle('cashout'..ante). THIS — not the

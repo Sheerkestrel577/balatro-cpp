@@ -998,6 +998,8 @@ void Balatro::openShop() {
             p.type = PACK_BUFFOON;
             p.size = PACKSZ_NORMAL;
             p.cost = 4;
+            if(ownedVouchers[V_LIQUIDATION]) p.cost/=2;
+            else if(ownedVouchers[V_CLEARANCE_SALE]) p.cost=p.cost*3/4;
             packOffers.push_back(p);
             continue;
         }
@@ -1013,6 +1015,8 @@ void Balatro::openShop() {
         p.type = keys::PACK_TABLE[pick].type;
         p.size = keys::PACK_TABLE[pick].size;
         p.cost = (p.size == PACKSZ_NORMAL) ? 4 : (p.size == PACKSZ_JUMBO ? 6 : 8);
+        if(ownedVouchers[V_LIQUIDATION]) p.cost/=2;
+        else if(ownedVouchers[V_CLEARANCE_SALE]) p.cost=p.cost*3/4;
         packOffers.push_back(p);
     }
     broadcast(SHOP_ENTERED, EventData{});
@@ -1404,7 +1408,8 @@ ShopItem Balatro::nextShopItem() {
         item.registryIdx = idx;
         item.cost = consumableRegistry()[idx].cost;
     }
-    if (ownedVouchers[V_CLEARANCE_SALE]) item.cost = item.cost * 3 / 4;
+    if(ownedVouchers[V_LIQUIDATION]) item.cost=item.cost/2;
+    else if(ownedVouchers[V_CLEARANCE_SALE]) item.cost=item.cost*3/4;
     return item;
 }
 
@@ -1466,7 +1471,9 @@ void Balatro::buyShopItem(int slot) {
 }
 
 void Balatro::buyVoucher() {
-    spendMoney(10);                       // ⚠ verify voucher cost
+    if(!ownedVouchers[V_CLEARANCE_SALE]) spendMoney(10);
+    else if(!ownedVouchers[V_LIQUIDATION]) spendMoney(7);
+    else spendMoney(5);
     ownedVouchers[shopVoucher] = true;
     applyVouchers();
     voucherBought = true;
