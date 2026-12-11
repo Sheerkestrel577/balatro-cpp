@@ -12,6 +12,8 @@ reinforcement-learning agents can play millions of runs fast.
 - Still has bugs in some joker interactions
 - Other decks/stakes (no plans)
 
+Parts of this code are AI-assisted.
+
 Files derived from Immolate are licensed CC BY-NC-SA 4.0 and keep their
 attribution headers. Balatro is by LocalThunk / Playstack; this project is
 not affiliated with them.
